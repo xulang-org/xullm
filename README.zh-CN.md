@@ -1,6 +1,6 @@
 # `xllm` — 纯 Xu 本地 LLM 推理与服务引擎
 
-[English](README.md) · [简体中文](README.zh-CN.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [官网](https://xllm.xulang.org/zh/)
 
 `xllm`（`github.com/xulang-org/xllm`）是从原 `examples/llm_engine` 独立出的纯 Xu 本地大模型推理、服务、离线量化、多模态视觉（VLM）、语法约束解码与 LoRA 后训练引擎，直接编译为原生机器码（`arm64` / `x86_64`），零 C/C++ 推理运行时依赖。
 
@@ -50,7 +50,7 @@ make test
 
 ## 已知边界
 
-- **仅 CPU 执行**：`xllm` 通过 `#sync/pool` 多线程与 `#tensor` MIR SIMD 融合在 CPU 上执行，不直接调度 `packages/metal`、CUDA 或 Vulkan GPU（GPU 推理见 `packages/gpu` 与 `packages/llm_metal`）。
+- **CPU + Apple Metal GPU 执行**：`xllm` 支持 `#sync/pool` 多线程与 `#tensor` MIR SIMD 融合 CPU 推理，并内置纯 Xu Apple Silicon Metal GPU 卸载（`--gpu` / `-ngl N`，见 `gpu_metal/`）。NVIDIA CUDA 与 Vulkan 后端仍位于 `packages/gpu` 与 `packages/llm_metal`。
 - **不支持的 imatrix 类型**：暂不支持 `IQ1`–`IQ4` imatrix 量化格式。
 - **CPU `f32` LoRA 训练**：后训练子命令仅在 CPU 上以 `f32` 更新 LoRA 适配器。
 

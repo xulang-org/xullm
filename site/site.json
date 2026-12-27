@@ -1,0 +1,157 @@
+{
+  "id": "xllm",
+  "name": "xllm",
+  "domain": "https://xllm.xulang.org",
+  "repo": "https://github.com/xulang-org/xllm",
+  "category": "engine",
+  "status": "active",
+  "accent_dark": "#818CF8",
+  "short_title": {
+    "en": "Pure-Xu Local LLM Inference, Serving & Post-Training Engine",
+    "zh": "纯 Xu 本地大模型推理、服务与后训练引擎"
+  },
+  "eyebrow": {
+    "en": "v{{version}} · Xu SDK v{{xu_sdk}} · CPU SIMD + Metal GPU",
+    "zh": "v{{version}} · Xu SDK v{{xu_sdk}} · CPU SIMD + Metal GPU"
+  },
+  "headline_html": {
+    "en": "x<span class=\"accent\">llm</span>",
+    "zh": "x<span class=\"accent\">llm</span>"
+  },
+  "tagline": {
+    "en": "Pure-Xu local LLM inference, serving, quantization, multimodal vision & LoRA post-training engine.",
+    "zh": "纯 Xu 本地大模型推理、服务、离线量化、多模态视觉与 LoRA 后训练引擎。"
+  },
+  "og_badges": ["Zero C/C++ Runtime", "CPU + Metal GPU", "GGUF v3 & VLM", "GBNF / LoRA"],
+  "mark_path": "/assets/xllm_mark.svg",
+  "favicon_path": "/assets/xllm_mark.svg",
+  "nav": [
+    { "href": "/", "label": { "en": "Overview", "zh": "概览" } },
+    { "href": "/docs/", "label": { "en": "Docs", "zh": "文档" } },
+    { "href": "/models/", "label": { "en": "Models & Quant", "zh": "模型与量化" } },
+    { "href": "/serve/", "label": { "en": "HTTP Serving", "zh": "服务协议" } }
+  ],
+  "ctas": [
+    { "href": "/docs/overview/", "label": { "en": "Get Started", "zh": "快速开始" } },
+    { "href": "/serve/", "label": { "en": "HTTP APIs", "zh": "服务接口" } },
+    { "href": "/models/", "label": { "en": "Formats & Quant", "zh": "模型与量化" } }
+  ],
+  "showcase": {
+    "type": "gallery",
+    "title": { "en": "xllm Architecture & CLI", "zh": "xllm 架构与命令行体验" },
+    "items": [
+      {
+        "label": { "en": "Execution Stack", "zh": "执行架构" },
+        "image": "/assets/showcase-arch.webp",
+        "caption": {
+          "en": "Standalone single-binary engine built directly on #tensor, #sync/pool, #net/http, #image, and pure-Xu Metal GPU kernels.",
+          "zh": "基于 #tensor、#sync/pool、#net/http、#image 与纯 Xu Metal GPU 核构建的零外部运行时单二进制引擎。"
+        },
+        "tags": ["arm64 / x86_64", "Zero C/C++ Runtime", "MIR Tensor Fusion"]
+      },
+      {
+        "label": { "en": "CLI & Serving", "zh": "CLI 与服务" },
+        "image": "/assets/showcase-serving.webp",
+        "caption": {
+          "en": "llama.cpp-style workflow with OpenAI, Anthropic, Responses, and Ollama compatible endpoints plus Prometheus metrics.",
+          "zh": "兼容 llama.cpp 风格命令行与 OpenAI / Anthropic / Responses / Ollama 协议，内置 Prometheus 指标。"
+        },
+        "tags": ["Continuous Batching", "JSON Schema", "GGUF v3"]
+      }
+    ]
+  },
+  "metrics": [
+    { "value": "CPU+Metal", "label": { "en": "SIMD Fusion & GPU Offload", "zh": "多核 SIMD 与 Metal GPU" } },
+    { "value": "GGUF v3", "label": { "en": "K-Quants & SafeTensors", "zh": "多源量化与流式加载" } },
+    { "value": "VLM+GBNF", "label": { "en": "Vision & JSON Schema", "zh": "多模态视觉与结构化解码" } },
+    { "value": "3 APIs", "label": { "en": "OpenAI · Anthropic · Ollama", "zh": "兼容三大标准服务协议" } }
+  ],
+  "cards": [
+    {
+      "kicker": { "en": "Inference", "zh": "核心推理" },
+      "title": { "en": "CPU SIMD & Metal GPU", "zh": "多核 SIMD 与 Metal 加速" },
+      "body_html": {
+        "en": "Zero-copy <code>mmap</code> weights, MIR tensor fusion (<code>--tensor-fusion</code>), <code>#sync/pool</code> threads, and pure-Xu Metal GPU offload (<code>--gpu</code>).",
+        "zh": "零拷贝 <code>mmap</code> 权重加载、MIR 张量融合、多线程线程池与纯 Xu Metal GPU 卸载（<code>--gpu</code>）。"
+      },
+      "tags": ["Paged KV", "Speculative --draft", "Metal GPU"],
+      "href": "/docs/overview/"
+    },
+    {
+      "kicker": { "en": "Architectures", "zh": "模型矩阵" },
+      "title": { "en": "GGUF v3, MoE, MLA & SSM", "zh": "全架构与离线量化" },
+      "body_html": {
+        "en": "LLaMA, Qwen2/3, Gemma, Mistral, Mixtral/DeepSeek MoE &amp; MLA, Mamba hybrid SSM, and offline <code>q4_k_m</code>/<code>q5_k_m</code> GGUF quantization.",
+        "zh": "覆盖 LLaMA、Qwen2/3、Gemma、Mistral、MoE、DeepSeek MLA、Mamba 混合架构与离线 GGUF v3 量化。"
+      },
+      "tags": ["SafeTensors", "Q2_K–Q8_K", "HF Sharded"],
+      "href": "/models/"
+    },
+    {
+      "kicker": { "en": "Multimodal & Grammar", "zh": "视觉与约束" },
+      "title": { "en": "VLM & JSON Schema Decoding", "zh": "多模态视觉与语法约束" },
+      "body_html": {
+        "en": "ViT+MLP <code>--mmproj</code> vision encoder with SSRF/LFI policy guards, plus Trie-indexed GBNF &amp; native JSON Schema masking.",
+        "zh": "内置 ViT+MLP <code>--mmproj</code> 视觉编码与 SSRF 防护，以及 Trie 加速的 GBNF / JSON Schema 约束解码。"
+      },
+      "tags": ["PNG/JPEG/BMP", "GBNF Trie", "response_format"],
+      "href": "/docs/overview/"
+    },
+    {
+      "kicker": { "en": "Post-Training", "zh": "微调对齐" },
+      "title": { "en": "LoRA, DPO, GRPO & RLVR", "zh": "纯 Xu 后训练套件" },
+      "body_html": {
+        "en": "Built-in CPU <code>f32</code> LoRA SFT, DPO, GRPO, RLVR, distillation, checkpoint resume, and PEFT SafeTensors export &amp; merge.",
+        "zh": "内置 CPU <code>f32</code> LoRA 微调、DPO、GRPO、RLVR、蒸馏训练、断点续训与 PEFT SafeTensors 合并导出。"
+      },
+      "tags": ["train-lora", "train-dpo", "train-grpo"],
+      "href": "/docs/roadmap/"
+    }
+  ],
+  "quickstart": {
+    "title": { "en": "Build, Quantize & Serve Locally", "zh": "编译、量化与本地启动服务" },
+    "link": "/serve/",
+    "link_label": { "en": "API Guide", "zh": "接口说明" },
+    "lang": "sh",
+    "lines": [
+      "git clone https://github.com/xulang-org/xllm && cd xllm",
+      "make check && make build && make test",
+      "./build/xllm quantize ./hf-model model-q4_k_m.gguf --type q4_k_m",
+      "./build/xllm serve model-q4_k_m.gguf --gpu --threads 8 --max-slots 8"
+    ]
+  },
+  "bridge": {
+    "title": { "en": "Looking for GPU libraries and AI agent frameworks in Xu?", "zh": "需要 Xu AI 智能体框架与多后端 GPU 扩展库？" },
+    "body": {
+      "en": "Explore the Xu AI Development Guide covering #tensor, packages/gpu, llm_metal, MCP, A2A, and RAG.",
+      "zh": "前往 xulang.org 查阅 Xu AI 研发指南，了解 #tensor、packages/gpu、MCP、A2A 与 RAG 全栈能力。"
+    },
+    "href": { "en": "https://xulang.org/docs/ai/", "zh": "https://xulang.org/zh/docs/ai/" },
+    "cta": { "en": "Open Xu AI Guide", "zh": "打开 Xu AI 指南" }
+  },
+  "docs": [
+    { "slug": "overview", "source": "README.md", "source_zh": "README.zh-CN.md", "group": { "en": "Core", "zh": "概览" }, "title": { "en": "Overview & CLI", "zh": "项目概览与 CLI" }, "summary": { "en": "Package layout, supported formats, build options, and subcommands.", "zh": "模块结构、模型格式、编译选项与完整子命令说明。" } },
+    { "slug": "roadmap", "source": "ROADMAP.md", "group": { "en": "Plan", "zh": "规划" }, "title": { "en": "Roadmap", "zh": "演进路线图" }, "summary": { "en": "Planned milestones for kernels, serving, quantization, and training.", "zh": "算子优化、服务能力、量化格式与训练功能路线图。" } },
+    { "slug": "references", "source": "REFERENCES.md", "group": { "en": "Research", "zh": "致谢" }, "title": { "en": "References & Papers", "zh": "论文与标准致谢" }, "summary": { "en": "Academic papers and technical standards mapped to xllm modules.", "zh": "与 xllm 源码模块一一对应的学术论文与技术标准。" } }
+  ],
+  "pages": [
+    {
+      "slug": "models",
+      "title": { "en": "Models, Formats & Quantization", "zh": "模型架构、格式与离线量化" },
+      "summary": { "en": "GGUF v3, SafeTensors, VLM projectors, MoE/MLA/SSM architectures, and offline quantization.", "zh": "GGUF v3、SafeTensors、VLM 投影器、MoE/MLA/SSM 架构与离线量化能力。" },
+      "html": {
+        "en": "<h1>Models, Formats &amp; Offline Quantization</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">Stream models straight from disk via zero-copy <code>mmap</code> or quantize HuggingFace checkpoints offline to GGUF v3.</p><div class=\"table-scroll\"><table><thead><tr><th>Category</th><th>Supported</th><th>Notes</th></tr></thead><tbody><tr><td>Containers</td><td>HF sharded dirs, SafeTensors, GGUF v3</td><td><code>F32</code>, <code>F16</code>, <code>BF16</code>, <code>F8_E4M3</code>, <code>Q4_0</code>–<code>Q8_0</code>, <code>Q2_K</code>–<code>Q6_K</code></td></tr><tr><td>Architectures</td><td>LLaMA, Qwen2/3, Gemma/2, Mistral, MoE, MLA, Mamba SSM</td><td>Partial/interleaved/NeoX/YaRN RoPE &amp; sliding window</td></tr><tr><td>Multimodal VLM</td><td><code>--mmproj</code> ViT+MLP</td><td>SafeTensors or <code>mmproj.gguf</code>; PNG/JPEG/PPM/BMP/data-URI/URL</td></tr><tr><td>Quantizer</td><td><code>q4_0</code>, <code>q8_0</code>, <code>q4_k</code>, <code>q5_k</code>, <code>q6_k</code>, <code>q4_k_m</code>, <code>q5_k_m</code></td><td>Accepts single SafeTensors, HF dir, or existing GGUF</td></tr><tr><td>Post-Training</td><td><code>train-lora</code>, <code>train-dpo</code>, <code>train-grpo</code>, <code>train-rlvr</code>, <code>train-distill</code></td><td>CPU <code>f32</code> LoRA with JSONL datasets &amp; PEFT export</td></tr></tbody></table></div>",
+        "zh": "<h1>模型架构、容器格式与离线量化</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">通过零拷贝 <code>mmap</code> 直接流式加载本地权重，或将 HuggingFace 检查点离线量化为 GGUF v3。</p><div class=\"table-scroll\"><table><thead><tr><th>类别</th><th>支持范围</th><th>说明</th></tr></thead><tbody><tr><td>容器格式</td><td>HF 分片目录、SafeTensors、GGUF v3</td><td><code>F32</code>、<code>F16</code>、<code>BF16</code>、<code>F8_E4M3</code>、<code>Q4_0</code>–<code>Q8_0</code>、<code>Q2_K</code>–<code>Q6_K</code></td></tr><tr><td>模型架构</td><td>LLaMA、Qwen2/3、Gemma/2、Mistral、MoE、MLA、Mamba SSM</td><td>部分/交错/NeoX/YaRN RoPE 与滑动窗口注意力</td></tr><tr><td>多模态 VLM</td><td><code>--mmproj</code> ViT+MLP</td><td>SafeTensors 或 <code>mmproj.gguf</code>；PNG/JPEG/PPM/BMP/URL/data URI</td></tr><tr><td>离线量化</td><td><code>q4_0</code>、<code>q8_0</code>、<code>q4_k</code>、<code>q5_k</code>、<code>q6_k</code>、<code>q4_k_m</code>、<code>q5_k_m</code></td><td>支持单文件 SafeTensors、HF 目录或现有 GGUF 输入</td></tr><tr><td>后训练微调</td><td><code>train-lora</code>、<code>train-dpo</code>、<code>train-grpo</code>、<code>train-rlvr</code>、<code>train-distill</code></td><td>CPU <code>f32</code> LoRA + JSONL 数据集与 PEFT 合并导出</td></tr></tbody></table></div>"
+      }
+    },
+    {
+      "slug": "serve",
+      "title": { "en": "HTTP Serving & Structured Decoding", "zh": "HTTP 服务协议与结构化解码" },
+      "summary": { "en": "OpenAI, Anthropic, Responses, and Ollama compatible continuous-batching server.", "zh": "兼容 OpenAI、Anthropic、Responses 与 Ollama 的连续批处理服务。" },
+      "html": {
+        "en": "<h1>HTTP Serving &amp; Constrained Decoding</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">Run continuous batching with paged KV prefix caching, SSE client-disconnect cancellation, CORS, <code>--api-key</code>, and Prometheus <code>/metrics</code>.</p><div class=\"table-scroll\"><table><thead><tr><th>Protocol</th><th>Endpoints</th></tr></thead><tbody><tr><td>OpenAI</td><td><code>POST /v1/chat/completions</code> · <code>/v1/completions</code> · <code>/v1/embeddings</code> · <code>/v1/responses</code></td></tr><tr><td>Anthropic</td><td><code>POST /v1/messages</code></td></tr><tr><td>Ollama</td><td><code>POST /api/chat</code> · <code>/api/generate</code></td></tr><tr><td>Health &amp; Observability</td><td><code>GET /health</code> · <code>GET /metrics</code> (Prometheus)</td></tr></tbody></table></div><section class=\"xu-panel\"><div class=\"xu-panel-head\"><span>start-server.sh</span><a href=\"/docs/overview/\">Full CLI Reference →</a></div><pre><code>./build/xllm serve model-q4_k_m.gguf \\\n  --gpu --threads 8 --ctx 8192 --max-slots 8 \\\n  --kv-dtype q8_0 --api-key sk-local-dev</code></pre></section>",
+        "zh": "<h1>HTTP 服务与结构化约束解码</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">支持 Paged KV 前缀缓存连续批处理、SSE 断连取消、CORS、<code>--api-key</code> 鉴权与 Prometheus <code>/metrics</code>。</p><div class=\"table-scroll\"><table><thead><tr><th>协议</th><th>支持端点</th></tr></thead><tbody><tr><td>OpenAI</td><td><code>POST /v1/chat/completions</code> · <code>/v1/completions</code> · <code>/v1/embeddings</code> · <code>/v1/responses</code></td></tr><tr><td>Anthropic</td><td><code>POST /v1/messages</code></td></tr><tr><td>Ollama</td><td><code>POST /api/chat</code> · <code>/api/generate</code></td></tr><tr><td>健康与监控</td><td><code>GET /health</code> · <code>GET /metrics</code> (Prometheus)</td></tr></tbody></table></div><section class=\"xu-panel\"><div class=\"xu-panel-head\"><span>start-server.sh</span><a href=\"/zh/docs/overview/\">查看完整 CLI 参考 →</a></div><pre><code>./build/xllm serve model-q4_k_m.gguf \\\n  --gpu --threads 8 --ctx 8192 --max-slots 8 \\\n  --kv-dtype q8_0 --api-key sk-local-dev</code></pre></section>"
+      }
+    }
+  ]
+}
