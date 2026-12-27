@@ -1,6 +1,6 @@
 # `xllm` — Pure-Xu Local LLM Inference & Serving Engine
 
-[English](README.md) · [简体中文](README.zh-CN.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Website](https://xllm.xulang.org)
 
 `xllm` (`github.com/xulang-org/xllm`) is a standalone, zero-C/C++-runtime LLM inference, serving, quantization, multimodal vision, structured decoding, and LoRA post-training engine written in pure Xu, compiled to native machine code (`arm64` / `x86_64`).
 
@@ -61,7 +61,7 @@ Build options:
 
 ## Known Limitations
 
-- **CPU-only execution**: `xllm` runs on CPU (`--threads N` via `#sync/pool` + `#tensor` MIR SIMD fusion) and does not dispatch to `packages/metal`, CUDA, or Vulkan GPU backends (see `packages/gpu` and `packages/llm_metal` for GPU inference).
+- **CPU + Apple Metal GPU execution**: `xllm` runs multi-threaded on CPU (`--threads N` via `#sync/pool` + `#tensor` MIR SIMD fusion) and supports pure-Xu Apple Silicon Metal GPU offload (`--gpu` / `-ngl N` via `gpu_metal`). NVIDIA CUDA and Vulkan GPU backends remain in `packages/gpu` and `packages/llm_metal`.
 - **Unsupported legacy/imatrix GGUF types**: `IQ1`–`IQ4` imatrix GGUF types are not supported.
 - **CPU `f32` LoRA training only**: Post-training subcommands update LoRA adapters in `f32` on CPU (no distributed or GPU training).
 
