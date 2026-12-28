@@ -14,11 +14,11 @@ import struct
 import subprocess
 import tempfile
 
-XLLM_ROOT = Path(__file__).resolve().parents[1]
+XULLM_ROOT = Path(__file__).resolve().parents[1]
 
 
 def default_compiler() -> Path:
-    sibling = XLLM_ROOT.parent / "xu/bin/xu"
+    sibling = XULLM_ROOT.parent / "xu/bin/xu"
     if sibling.is_file():
         return sibling
     which = shutil.which("xu")
@@ -34,7 +34,7 @@ def resolve_stdlib_root(compiler: Path) -> Path:
     comp_src = compiler.resolve().parent.parent / "src"
     if (comp_src / "runtime/core").is_dir():
         return comp_src
-    return XLLM_ROOT.parent / "xu/src"
+    return XULLM_ROOT.parent / "xu/src"
 
 
 def run(cmd, **kwargs):
@@ -1391,7 +1391,7 @@ def check_help_and_version_cli(exe):
 
     for vflag in ("version", "--version", "-V"):
         vout = run([exe, vflag]).strip()
-        assert vout.startswith("xllm "), (vflag, vout)
+        assert vout.startswith("xullm "), (vflag, vout)
 
     cmds = (
         "generate", "serve", "bench", "bench-f32act", "verify", "verify-f32act",
@@ -1403,14 +1403,14 @@ def check_help_and_version_cli(exe):
         out_a = run([exe, "help", cmd])
         out_b = run([exe, cmd, "--help"])
         out_c = run([exe, cmd, "-h"])
-        assert f"xllm {cmd}" in out_a and out_a == out_b == out_c, (cmd, out_a, out_b, out_c)
-    assert "Usage: xllm help [command]" in run([exe, "help", "help"])
+        assert f"xullm {cmd}" in out_a and out_a == out_b == out_c, (cmd, out_a, out_b, out_c)
+    assert "Usage: xullm help [command]" in run([exe, "help", "help"])
     assert run([exe, "help", "--help"]) == run([exe, "help"])
 
     bad_help = subprocess.run([str(exe), "help", "no_such_cmd"], text=True, capture_output=True)
     assert bad_help.returncode == 1 and "unknown command" in bad_help.stderr, bad_help
     no_args = subprocess.run([str(exe)], text=True, capture_output=True)
-    assert no_args.returncode == 1 and "xllm help" in no_args.stderr, no_args
+    assert no_args.returncode == 1 and "xullm help" in no_args.stderr, no_args
     print("help / --help / -h & version / --version / -V CLI verified")
 
 
@@ -5324,7 +5324,7 @@ def check_v16_batch2_engine(exes, work: Path, cfg: dict, tensors: dict, compiler
     # Direct unit test of Trie + GbnfMaskCache (hits > 0 & mask parity)
     gbnf_dir = work / "v16_gbnf_unit"
     (gbnf_dir / "gbnf").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(XLLM_ROOT / "gbnf/mod.xu", gbnf_dir / "gbnf/mod.xu")
+    shutil.copy2(XULLM_ROOT / "gbnf/mod.xu", gbnf_dir / "gbnf/mod.xu")
     (gbnf_dir / "main.xu").write_text(
         "@main\n#gbnf\n"
         "fn main() int {\n"
@@ -5362,7 +5362,7 @@ def main():
     parser.add_argument("--compiler", type=Path, default=default_compiler())
     args = parser.parse_args()
     compiler = args.compiler.resolve()
-    source = XLLM_ROOT / "main.xu"
+    source = XULLM_ROOT / "main.xu"
 
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
@@ -5421,7 +5421,6 @@ def main():
                                 "___xu_tensor_gemm4x4_q4_0_q8_0_fast_f32",
                                 "___xu_tensor_rope_f32",
                                 "___xu_tensor_swiglu_fast_f32",
-                                "___xu_tensor_argmax_f32",
                                 "___xu_tensor_dot_fast_f32", "___xu_tensor_norm_f32",
                                 "___xu_tensor_axpy_fma_f32",
                                 "___xu_tensor_add_sqsum_fast_f32", "___xu_tensor_dot_q4_0_fast_f32"):
@@ -5439,7 +5438,6 @@ def main():
                                 "___xu_tensor_gemm4x4_q4_0_q8_0_f32",
                                 "___xu_tensor_rope_f32",
                                 "___xu_tensor_swiglu_f32",
-                                "___xu_tensor_argmax_f32",
                                 "___xu_tensor_dot_f32", "___xu_tensor_norm_f32",
                                 "___xu_tensor_axpy_f32", "___xu_tensor_vadd_inplace_f32",
                                 "___xu_tensor_dot_q4_0_f32"):

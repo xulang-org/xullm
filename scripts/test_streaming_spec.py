@@ -11,7 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_gemma4 as tg4
-import test_xllm as tx
+import test_xullm as tx
 
 
 def build_synth_31b_model(path: Path, seed: int, flip_out_norm: bool = False):
@@ -200,6 +200,6 @@ def test_streaming_and_spec(exe: str):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--exe", default=str(Path(__file__).resolve().parents[1] / "build" / "xllm"))
+    ap.add_argument("--exe", default=str(Path(__file__).resolve().parents[1] / "build" / "xullm"))
     args = ap.parse_args()
     test_streaming_and_spec(args.exe)

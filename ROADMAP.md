@@ -1,6 +1,6 @@
-# xllm Roadmap
+# xullm Roadmap
 
-**Vision**: Build `xllm` into a competitive, zero-dependency, pure-Xu single-binary LLM inference engine (`0` non-system dynamic libraries on macOS), while keeping low-level primitives (`#tensor`, `#gpu`, `packages/*`) cleanly separated in their underlying repositories.
+**Vision**: Build `xullm` into a competitive, zero-dependency, pure-Xu single-binary LLM inference engine (`0` non-system dynamic libraries on macOS), while keeping low-level primitives (`#tensor`, `#gpu`, `packages/*`) cleanly separated in their underlying repositories.
 
 ---
 
@@ -25,7 +25,7 @@
    - Direct `mmap.open` + `advise_sequential` for GGUF and SafeTensors, eliminating full-file copies and streaming syscalls (with `os.File` / `os.read` fallback).
 
 ### Verified Results (`dim=2048, hidden=5632, L=8, n_heads=16, n_kv_heads=8`, Apple M4 `4P+6E`)
-- `make check`, `make build`, `make build-strict`, `test_tensor_types.py`, and full `make test` PASS; `/usr/bin/otool -L build/xllm` links ONLY `/usr/lib/libSystem.B.dylib`.
+- `make check`, `make build`, `make build-strict`, `test_tensor_types.py`, and full `make test` PASS; `/usr/bin/otool -L build/xullm` links ONLY `/usr/lib/libSystem.B.dylib`.
 - Zero-copy `mmap` load time (`q4_k` ~212 MB): **3 ms** (down from ~384 ms).
 - `q4_k` (`--q8k-act`, `P=32`): 4T prefill **275.6 tok/s** (`1.88x` decode `184.3 tok/s`, vs baseline `182.8` / `142.3 tok/s`), 8T prefill **349.2 tok/s** (`212.0 tok/s` decode).
 - `q4_k` (`--q8k-act`, `P=256`): 4T prefill **247.6 tok/s** (vs `161.0` baseline), 4T decode **161.6 tok/s** (`1.99x` vs `1T`, vs `108.1` baseline); 8T prefill **322.8 tok/s**.
@@ -48,7 +48,7 @@
    - `--gpu`, `-ngl N` / `--gpu-layers N` partial & full offload hooks across `forward_token`, `forward_rows`, `forward_prefill_batch`, `forward_decode_batch`, continuous batching, and HTTP `serve`.
 
 ### Verified Results (`dim=2048, hidden=5632, L=8`, 217.2 MB, Apple M4 `4P+6E` / 10-core GPU)
-- `make check`, `make build`, `make build-strict`, `test_tensor_types.py` (4/4 OK), and full `make test` PASS; `/usr/bin/otool -L build/xllm` links ONLY `/usr/lib/libSystem.B.dylib`.
+- `make check`, `make build`, `make build-strict`, `test_tensor_types.py` (4/4 OK), and full `make test` PASS; `/usr/bin/otool -L build/xullm` links ONLY `/usr/lib/libSystem.B.dylib`.
 - **12/12 Metal parity tests PASS** ([scripts/test_metal_gpu.py](scripts/test_metal_gpu.py)): `f32` (`3.58e-07`), `q4_0` (`4.77e-07`), `q4_0 -ngl 1` (`1.09e-02`), `q8_0` (`5.96e-07`), `q4_k` `zcopy=true` (`1.19e-06`), `q4_k -ngl 1` (`5.96e-07`), `q5_k` `zcopy=true` (`7.15e-07`), `q6_k` `zcopy=true` (`9.54e-07`), `qwen2_bias_qknorm` (`9.54e-07`), `gemma2_geglu_postnorm` (`9.54e-07`) — all `seq == cb` bit-exact — plus `generate --gpu` and `P=32` `gemm_mm` prefill parity across all 6 formats (`f32`/`q4_0`/`q8_0`/`q4_k`/`q5_k`/`q6_k`).
 - **`Q4_0` (`dim=2048, L=8`)**:
   - `P=32` prefill: Metal `--gpu` **1726.8 tok/s** (`ttft=18.5 ms`, `3.83x` vs CPU 1T `451.0`, `1.73x` vs CPU 8T `1000.2`); decode `207.0 tok/s` (`p50=4.7 ms`).
@@ -71,7 +71,7 @@
    - Mixed-quant CPU + Metal kernels: `BF16`, `IQ3_XS`, `IQ4_NL` / `IQ4_XS` dequantization & SIMD/MSL dot-product kernels targeting local `~/ai/models/gemma-4/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive.gguf` (3.13 GB) and `gemma-4-31b-it-uncensored-heretic.Q4_K_M.gguf` (18.69 GB).
 2. **Modular package refactor & Interactive Chat**:
    - Split `main.xu` into clean subpackages (`gguf/`, `tokenizer/`, `sampler/`, `kv/`, `server/`, `train/`, `cli/`) while preserving `XU_TENSOR_FUSION=1` hot-path lowering and zero-dylib linkage.
-   - Add `xllm chat` REPL with token streaming, auto-detected chat templates, `/reset`, `/stats`, and system prompt support.
+   - Add `xullm chat` REPL with token streaming, auto-detected chat templates, `/reset`, `/stats`, and system prompt support.
 
 ---
 

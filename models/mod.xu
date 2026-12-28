@@ -79,7 +79,7 @@ pub fn resolve_pull_url(src &string) string {
 
 pub fn run_models_cmd(args &[]string, models_dir_arg &string) int {
     if args.len < 2 {
-        eprintln("usage: xllm models <list|rm|pull> ... [--models-dir DIR]")
+        eprintln("usage: xullm models <list|rm|pull> ... [--models-dir DIR]")
         << 1
     }
     sub := args[1] + ""
@@ -114,7 +114,7 @@ pub fn run_models_cmd(args &[]string, models_dir_arg &string) int {
     }
     if sub == "rm" {
         if args.len < 3 {
-            eprintln("usage: xllm models rm <name> [--models-dir DIR]")
+            eprintln("usage: xullm models rm <name> [--models-dir DIR]")
             << 1
         }
         mname := args[2] + ""
@@ -132,7 +132,7 @@ pub fn run_models_cmd(args &[]string, models_dir_arg &string) int {
     }
     if sub == "pull" {
         if args.len < 4 {
-            eprintln("usage: xllm models pull <url|hf://org/repo/file> <local_name> [--models-dir DIR]")
+            eprintln("usage: xullm models pull <url|hf://org/repo/file> <local_name> [--models-dir DIR]")
             << 1
         }
         src_spec := args[2] + ""

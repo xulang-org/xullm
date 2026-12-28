@@ -1,8 +1,8 @@
 # Local records and generated artifacts
 build/
 site/dist/
-/xllm
-/xllm-strict
+/xullm
+/xullm-strict
 *.exe
 *.o
 *.a

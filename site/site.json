@@ -1,8 +1,8 @@
 {
-  "id": "xllm",
-  "name": "xllm",
-  "domain": "https://xllm.xulang.org",
-  "repo": "https://github.com/xulang-org/xllm",
+  "id": "xullm",
+  "name": "xullm",
+  "domain": "https://xullm.xulang.org",
+  "repo": "https://github.com/xulang-org/xullm",
   "category": "engine",
   "status": "active",
   "accent_dark": "#818CF8",
@@ -15,16 +15,16 @@
     "zh": "v{{version}} · Xu SDK v{{xu_sdk}} · MIT 开源 · CPU SIMD + Metal GPU"
   },
   "headline_html": {
-    "en": "x<span class=\"accent\">llm</span>",
-    "zh": "x<span class=\"accent\">llm</span>"
+    "en": "xu<span class=\"accent\">llm</span>",
+    "zh": "xu<span class=\"accent\">llm</span>"
   },
   "tagline": {
     "en": "Pure-Xu local LLM inference, serving, quantization, multimodal vision & LoRA post-training engine.",
     "zh": "纯 Xu 本地大模型推理、服务、离线量化、多模态视觉与 LoRA 后训练引擎。"
   },
   "og_badges": ["Zero C/C++ Runtime", "CPU + Metal GPU", "GGUF v3 & VLM", "GBNF / LoRA"],
-  "mark_path": "/assets/xllm_mark.svg",
-  "favicon_path": "/assets/xllm_mark.svg",
+  "mark_path": "/assets/xullm_mark.svg",
+  "favicon_path": "/assets/xullm_mark.svg",
   "nav": [
     { "href": "/", "label": { "en": "Overview", "zh": "概览" } },
     { "href": "/docs/", "label": { "en": "Docs", "zh": "文档" } },
@@ -38,7 +38,7 @@
   ],
   "showcase": {
     "type": "gallery",
-    "title": { "en": "xllm Architecture & CLI", "zh": "xllm 架构与命令行体验" },
+    "title": { "en": "xullm Architecture & CLI", "zh": "xullm 架构与命令行体验" },
     "items": [
       {
         "label": { "en": "Execution Stack", "zh": "执行架构" },
@@ -114,10 +114,10 @@
     "link_label": { "en": "API Guide", "zh": "接口说明" },
     "lang": "sh",
     "lines": [
-      "git clone https://github.com/xulang-org/xllm && cd xllm",
+      "git clone https://github.com/xulang-org/xullm && cd xullm",
       "make check && make build && make test",
-      "./build/xllm quantize ./hf-model model-q4_k_m.gguf --type q4_k_m",
-      "./build/xllm serve model-q4_k_m.gguf --gpu --threads 8 --max-slots 8"
+      "./build/xullm quantize ./hf-model model-q4_k_m.gguf --type q4_k_m",
+      "./build/xullm serve model-q4_k_m.gguf --gpu --threads 8 --max-slots 8"
     ]
   },
   "bridge": {
@@ -132,7 +132,7 @@
   "docs": [
     { "slug": "overview", "source": "README.md", "source_zh": "README.zh-CN.md", "group": { "en": "Core", "zh": "概览" }, "title": { "en": "Overview & CLI", "zh": "项目概览与 CLI" }, "summary": { "en": "Package layout, supported formats, build options, and subcommands.", "zh": "模块结构、模型格式、编译选项与完整子命令说明。" } },
     { "slug": "roadmap", "source": "ROADMAP.md", "group": { "en": "Plan", "zh": "规划" }, "title": { "en": "Roadmap", "zh": "演进路线图" }, "summary": { "en": "Planned milestones for kernels, serving, quantization, and training.", "zh": "算子优化、服务能力、量化格式与训练功能路线图。" } },
-    { "slug": "references", "source": "REFERENCES.md", "group": { "en": "Research", "zh": "致谢" }, "title": { "en": "References & Papers", "zh": "论文与标准致谢" }, "summary": { "en": "Academic papers and technical standards mapped to xllm modules.", "zh": "与 xllm 源码模块一一对应的学术论文与技术标准。" } }
+    { "slug": "references", "source": "REFERENCES.md", "group": { "en": "Research", "zh": "致谢" }, "title": { "en": "References & Papers", "zh": "论文与标准致谢" }, "summary": { "en": "Academic papers and technical standards mapped to xullm modules.", "zh": "与 xullm 源码模块一一对应的学术论文与技术标准。" } }
   ],
   "pages": [
     {
@@ -149,8 +149,8 @@
       "title": { "en": "HTTP Serving & Structured Decoding", "zh": "HTTP 服务协议与结构化解码" },
       "summary": { "en": "OpenAI, Anthropic, Responses, and Ollama compatible continuous-batching server.", "zh": "兼容 OpenAI、Anthropic、Responses 与 Ollama 的连续批处理服务。" },
       "html": {
-        "en": "<h1>HTTP Serving &amp; Constrained Decoding</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">Run continuous batching with paged KV prefix caching, SSE client-disconnect cancellation, CORS, <code>--api-key</code>, and Prometheus <code>/metrics</code>.</p><div class=\"table-scroll\"><table><thead><tr><th>Protocol</th><th>Endpoints</th></tr></thead><tbody><tr><td>OpenAI</td><td><code>POST /v1/chat/completions</code> · <code>/v1/completions</code> · <code>/v1/embeddings</code> · <code>/v1/responses</code></td></tr><tr><td>Anthropic</td><td><code>POST /v1/messages</code></td></tr><tr><td>Ollama</td><td><code>POST /api/chat</code> · <code>/api/generate</code></td></tr><tr><td>Health &amp; Observability</td><td><code>GET /health</code> · <code>GET /metrics</code> (Prometheus)</td></tr></tbody></table></div><section class=\"xu-panel\"><div class=\"xu-panel-head\"><span>start-server.sh</span><a href=\"/docs/overview/\">Full CLI Reference →</a></div><pre><code>./build/xllm serve model-q4_k_m.gguf \\\n  --gpu --threads 8 --ctx 8192 --max-slots 8 \\\n  --kv-dtype q8_0 --api-key sk-local-dev</code></pre></section>",
-        "zh": "<h1>HTTP 服务与结构化约束解码</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">支持 Paged KV 前缀缓存连续批处理、SSE 断连取消、CORS、<code>--api-key</code> 鉴权与 Prometheus <code>/metrics</code>。</p><div class=\"table-scroll\"><table><thead><tr><th>协议</th><th>支持端点</th></tr></thead><tbody><tr><td>OpenAI</td><td><code>POST /v1/chat/completions</code> · <code>/v1/completions</code> · <code>/v1/embeddings</code> · <code>/v1/responses</code></td></tr><tr><td>Anthropic</td><td><code>POST /v1/messages</code></td></tr><tr><td>Ollama</td><td><code>POST /api/chat</code> · <code>/api/generate</code></td></tr><tr><td>健康与监控</td><td><code>GET /health</code> · <code>GET /metrics</code> (Prometheus)</td></tr></tbody></table></div><section class=\"xu-panel\"><div class=\"xu-panel-head\"><span>start-server.sh</span><a href=\"/zh/docs/overview/\">查看完整 CLI 参考 →</a></div><pre><code>./build/xllm serve model-q4_k_m.gguf \\\n  --gpu --threads 8 --ctx 8192 --max-slots 8 \\\n  --kv-dtype q8_0 --api-key sk-local-dev</code></pre></section>"
+        "en": "<h1>HTTP Serving &amp; Constrained Decoding</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">Run continuous batching with paged KV prefix caching, SSE client-disconnect cancellation, CORS, <code>--api-key</code>, and Prometheus <code>/metrics</code>.</p><div class=\"table-scroll\"><table><thead><tr><th>Protocol</th><th>Endpoints</th></tr></thead><tbody><tr><td>OpenAI</td><td><code>POST /v1/chat/completions</code> · <code>/v1/completions</code> · <code>/v1/embeddings</code> · <code>/v1/responses</code></td></tr><tr><td>Anthropic</td><td><code>POST /v1/messages</code></td></tr><tr><td>Ollama</td><td><code>POST /api/chat</code> · <code>/api/generate</code></td></tr><tr><td>Health &amp; Observability</td><td><code>GET /health</code> · <code>GET /metrics</code> (Prometheus)</td></tr></tbody></table></div><section class=\"xu-panel\"><div class=\"xu-panel-head\"><span>start-server.sh</span><a href=\"/docs/overview/\">Full CLI Reference →</a></div><pre><code>./build/xullm serve model-q4_k_m.gguf \\\n  --gpu --threads 8 --ctx 8192 --max-slots 8 \\\n  --kv-dtype q8_0 --api-key sk-local-dev</code></pre></section>",
+        "zh": "<h1>HTTP 服务与结构化约束解码</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">支持 Paged KV 前缀缓存连续批处理、SSE 断连取消、CORS、<code>--api-key</code> 鉴权与 Prometheus <code>/metrics</code>。</p><div class=\"table-scroll\"><table><thead><tr><th>协议</th><th>支持端点</th></tr></thead><tbody><tr><td>OpenAI</td><td><code>POST /v1/chat/completions</code> · <code>/v1/completions</code> · <code>/v1/embeddings</code> · <code>/v1/responses</code></td></tr><tr><td>Anthropic</td><td><code>POST /v1/messages</code></td></tr><tr><td>Ollama</td><td><code>POST /api/chat</code> · <code>/api/generate</code></td></tr><tr><td>健康与监控</td><td><code>GET /health</code> · <code>GET /metrics</code> (Prometheus)</td></tr></tbody></table></div><section class=\"xu-panel\"><div class=\"xu-panel-head\"><span>start-server.sh</span><a href=\"/zh/docs/overview/\">查看完整 CLI 参考 →</a></div><pre><code>./build/xullm serve model-q4_k_m.gguf \\\n  --gpu --threads 8 --ctx 8192 --max-slots 8 \\\n  --kv-dtype q8_0 --api-key sk-local-dev</code></pre></section>"
       }
     }
   ]

@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import test_xllm as tx
+import test_xullm as tx
 
 IQ3S_GRID = [
     0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
@@ -525,7 +525,7 @@ def test_synthetic_e2b(exe, tmpdir):
         max_diff = 0.0
         for step_i, ((xt, xb), (pt, pl)) in enumerate(zip(seq[0], py_req0)):
             xl = tx.bits_to_f32(xb)
-            assert xt == pt, f"T={th} step {step_i}: xllm tok {xt} ({xl}) != py tok {pt} ({pl})"
+            assert xt == pt, f"T={th} step {step_i}: xullm tok {xt} ({xl}) != py tok {pt} ({pl})"
             max_diff = max(max_diff, abs(xl - pl))
         assert max_diff < 2e-4, f"E2B synth T={th} diff={max_diff}"
         print(f"[PASS] synth gemma4-e2b T={th} (IQ3_S+BF16+Q4_K+Q6_K+PLE+shared_kv) seq==cb max_diff={max_diff:.2e}")
@@ -542,7 +542,7 @@ def test_synthetic_e2b(exe, tmpdir):
         max_diff = 0.0
         for step_i, ((xt, xb), (pt, pl)) in enumerate(zip(seq[0], py_req0)):
             xl = tx.bits_to_f32(xb)
-            assert xt == pt, f"{label} step {step_i}: xllm tok {xt} ({xl}) != py tok {pt} ({pl})"
+            assert xt == pt, f"{label} step {step_i}: xullm tok {xt} ({xl}) != py tok {pt} ({pl})"
             max_diff = max(max_diff, abs(xl - pl))
         assert max_diff < tol, f"E2B synth {label} diff={max_diff}"
         print(f"[PASS] synth gemma4-e2b {label} ngl={meta['metal_layers']} zcopy={meta['metal_zero_copy']} seq==cb max_diff={max_diff:.2e}")
@@ -649,7 +649,7 @@ def test_synthetic_31b(exe, tmpdir):
         max_diff = 0.0
         for step_i, ((xt, xb), (pt, pl)) in enumerate(zip(seq[0], py_req0)):
             xl = tx.bits_to_f32(xb)
-            assert xt == pt, f"T={th} step {step_i}: xllm tok {xt} != py tok {pt}"
+            assert xt == pt, f"T={th} step {step_i}: xullm tok {xt} != py tok {pt}"
             max_diff = max(max_diff, abs(xl - pl))
         assert max_diff < 2e-4, f"31B synth T={th} diff={max_diff}"
         print(f"[PASS] synth gemma4-31b T={th} (per-layer kvh + k_eq_v + v_norm) seq==cb max_diff={max_diff:.2e}")
@@ -666,7 +666,7 @@ def test_synthetic_31b(exe, tmpdir):
         max_diff = 0.0
         for step_i, ((xt, xb), (pt, pl)) in enumerate(zip(seq[0], py_req0)):
             xl = tx.bits_to_f32(xb)
-            assert xt == pt, f"{label} step {step_i}: xllm tok {xt} ({xl}) != py tok {pt} ({pl})"
+            assert xt == pt, f"{label} step {step_i}: xullm tok {xt} ({xl}) != py tok {pt} ({pl})"
             max_diff = max(max_diff, abs(xl - pl))
         assert max_diff < tol, f"31B synth {label} diff={max_diff}"
         print(f"[PASS] synth gemma4-31b {label} ngl={meta['metal_layers']} zcopy={meta['metal_zero_copy']} seq==cb max_diff={max_diff:.2e}")
@@ -716,7 +716,7 @@ def test_real_e2b(exe, model_path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--exe", default=str(Path(__file__).resolve().parents[1] / "build" / "xllm"))
+    ap.add_argument("--exe", default=str(Path(__file__).resolve().parents[1] / "build" / "xullm"))
     ap.add_argument("--skip-real", action="store_true")
     args = ap.parse_args()
 
