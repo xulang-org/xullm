@@ -11,8 +11,8 @@
     "zh": "纯 Xu 本地大模型推理、服务与后训练引擎"
   },
   "eyebrow": {
-    "en": "v{{version}} · Xu SDK v{{xu_sdk}} · CPU SIMD + Metal GPU",
-    "zh": "v{{version}} · Xu SDK v{{xu_sdk}} · CPU SIMD + Metal GPU"
+    "en": "v{{version}} · Xu SDK v{{xu_sdk}} · MIT · CPU SIMD + Metal GPU",
+    "zh": "v{{version}} · Xu SDK v{{xu_sdk}} · MIT 开源 · CPU SIMD + Metal GPU"
   },
   "headline_html": {
     "en": "x<span class=\"accent\">llm</span>",

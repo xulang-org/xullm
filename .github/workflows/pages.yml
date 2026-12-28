@@ -6,12 +6,14 @@ on:
     paths:
       - 'site/**'
       - '*.md'
+      - 'LICENSE'
       - 'xu.xun'
       - '.github/workflows/pages.yml'
   pull_request:
     paths:
       - 'site/**'
       - '*.md'
+      - 'LICENSE'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
