@@ -21,7 +21,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_xllm import XLLM_ROOT, build, default_compiler, resolve_stdlib_root
+from test_xullm import XULLM_ROOT, build, default_compiler, resolve_stdlib_root
 
 PROMPTS = [
     "The capital of France is",
@@ -199,7 +199,7 @@ def main():
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     model = args.model.expanduser().resolve()
-    source = XLLM_ROOT / "main.xu"
+    source = XULLM_ROOT / "main.xu"
 
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)

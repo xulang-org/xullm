@@ -22,17 +22,17 @@ check:
 
 build:
 	@mkdir -p build
-	$(XU) build --tensor-fusion --tensor-fast-math main.xu -o build/xllm
+	$(XU) build --tensor-fusion --tensor-fast-math main.xu -o build/xullm
 
 build-strict:
 	@mkdir -p build
-	$(XU) build --tensor-fusion main.xu -o build/xllm-strict
+	$(XU) build --tensor-fusion main.xu -o build/xullm-strict
 
 test:
-	python3 scripts/test_xllm.py --compiler $(XU)
+	python3 scripts/test_xullm.py --compiler $(XU)
 
 test-gpu: build
-	python3 scripts/test_metal_gpu.py --exe build/xllm
+	python3 scripts/test_metal_gpu.py --exe build/xullm
 
 bench-llamacpp:
 	@if [ -z "$(MODEL)" ]; then echo "usage: make bench-llamacpp MODEL=/path/to/model.gguf" >&2; exit 2; fi

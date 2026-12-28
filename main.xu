@@ -20,7 +20,7 @@
 #quantize
 #vision
 
-const XLLM_VERSION = "0.1.0"
+const XULLM_VERSION = "0.1.1"
 const RMS_CAP = 2048
 const KV_BLOCK_SIZE = 16
 const MAX_BATCH_SLOTS = 4
@@ -14452,12 +14452,12 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int, 
 }
 
 fn print_main_help() {
-    println("xllm " + XLLM_VERSION + " - Pure-Xu Local LLM Inference & Serving Engine")
+    println("xullm " + XULLM_VERSION + " - Pure-Xu Local LLM Inference & Serving Engine")
     println("")
     println("Usage:")
-    println("  xllm <command> [args...] [options...]")
-    println("  xllm help [command]")
-    println("  xllm --help | -h | --version | -V")
+    println("  xullm <command> [args...] [options...]")
+    println("  xullm help [command]")
+    println("  xullm --help | -h | --version | -V")
     println("")
     println("Inference & Serving:")
     println("  generate       Run single-sequence text/VLM generation")
@@ -14484,7 +14484,7 @@ fn print_main_help() {
     println("  train-distill  Logit-distillation LoRA training from a teacher model")
     println("")
     println("General:")
-    println("  help           Show this help or command-specific help (xllm help <command>)")
+    println("  help           Show this help or command-specific help (xullm help <command>)")
     println("  version        Print version information")
     println("")
     println("Common Options:")
@@ -14506,13 +14506,13 @@ fn print_main_help() {
     println("  -h, --help          Show help")
     println("  -V, --version       Show version")
     println("")
-    println("Run 'xllm help <command>' or 'xllm <command> --help' for command-specific options.")
+    println("Run 'xullm help <command>' or 'xullm <command> --help' for command-specific options.")
 }
 
 fn print_cmd_help(cmd &string) int {
     c := *cmd
     if c == "generate" {
-        println("Usage: xllm generate <model> <prompt|ids:...> [max_tokens] [temp_milli] [top_k] [options...]")
+        println("Usage: xullm generate <model> <prompt|ids:...> [max_tokens] [temp_milli] [top_k] [options...]")
         println("")
         println("Run single-sequence generation (supports GGUF, SafeTensors, HF dirs, VLM, LoRA, GBNF, draft).")
         println("")
@@ -14551,11 +14551,11 @@ fn print_cmd_help(cmd &string) int {
         println("  --q8k-act / --f32-act       Toggle integer Q8_K vs F32 K-quant activations")
         println("")
         println("Example:")
-        println("  xllm generate model.gguf \"The capital of France is\" 64 0 40 --threads 4")
+        println("  xullm generate model.gguf \"The capital of France is\" 64 0 40 --threads 4")
         << 0
     }
     if c == "serve" {
-        println("Usage: xllm serve <model> [host:port] [options...]")
+        println("Usage: xullm serve <model> [host:port] [options...]")
         println("")
         println("Start an OpenAI (/v1/chat/completions, /v1/completions, /v1/embeddings, /v1/responses),")
         println("Anthropic (/v1/messages), and Ollama (/api/chat, /api/generate) compatible HTTP/SSE server.")
@@ -14589,11 +14589,11 @@ fn print_cmd_help(cmd &string) int {
         println("  --q8k-act / --f32-act       Toggle integer Q8_K vs F32 K-quant activations")
         println("")
         println("Example:")
-        println("  xllm serve model.gguf 127.0.0.1:8080 --threads 4 --kv-dtype f16 --max-slots 4")
+        println("  xullm serve model.gguf 127.0.0.1:8080 --threads 4 --kv-dtype f16 --max-slots 4")
         << 0
     }
     if c == "bench" || c == "bench-f32act" {
-        println("Usage: xllm " + c + " <model> [steps] [mode] [prompt_len] [options...]")
+        println("Usage: xullm " + c + " <model> [steps] [mode] [prompt_len] [options...]")
         println("")
         println("Measure load time, TTFT, decode latency (P50/P99), and single or continuous-batch throughput.")
         println("")
@@ -14613,7 +14613,7 @@ fn print_cmd_help(cmd &string) int {
         << 0
     }
     if c == "verify" || c == "verify-f32act" {
-        println("Usage: xllm " + c + " <model> [options...]")
+        println("Usage: xullm " + c + " <model> [options...]")
         println("")
         println("Compare sequential vs continuous-batch outputs bit-for-bit across paged KV slots.")
         println("")
@@ -14631,7 +14631,7 @@ fn print_cmd_help(cmd &string) int {
         << 0
     }
     if c == "perplexity" {
-        println("Usage: xllm perplexity <model> <prompt|ids:...|@filepath> [--ctx N] [--stride N] [--kv-dtype D] [--lora PATH]")
+        println("Usage: xullm perplexity <model> <prompt|ids:...|@filepath> [--ctx N] [--stride N] [--kv-dtype D] [--lora PATH]")
         println("")
         println("Evaluate sliding-window negative log-likelihood and perplexity.")
         println("")
@@ -14645,13 +14645,13 @@ fn print_cmd_help(cmd &string) int {
         << 0
     }
     if c == "inspect" {
-        println("Usage: xllm inspect <model> [--ctx N] [--mmproj PATH]")
+        println("Usage: xullm inspect <model> [--ctx N] [--mmproj PATH]")
         println("")
         println("Print model architecture metadata, parameter estimate, and per-token KV cache footprint.")
         << 0
     }
     if c == "quantize" {
-        println("Usage: xllm quantize <in.safetensors|in.gguf|hf_dir> <out.gguf> [--type TYPE]")
+        println("Usage: xullm quantize <in.safetensors|in.gguf|hf_dir> <out.gguf> [--type TYPE]")
         println("")
         println("Quantize SafeTensors (F32/F16/BF16), HuggingFace directories, or GGUF files into GGUF v3.")
         println("")
@@ -14660,7 +14660,7 @@ fn print_cmd_help(cmd &string) int {
         << 0
     }
     if c == "models" {
-        println("Usage: xllm models <list|rm|pull> ... [--models-dir DIR]")
+        println("Usage: xullm models <list|rm|pull> ... [--models-dir DIR]")
         println("")
         println("Manage the local model cache directory.")
         println("")
@@ -14674,13 +14674,13 @@ fn print_cmd_help(cmd &string) int {
         << 0
     }
     if c == "merge-lora" {
-        println("Usage: xllm merge-lora <base.safetensors> <lora_path> <out_merged.safetensors> [--lora-scale F]")
+        println("Usage: xullm merge-lora <base.safetensors> <lora_path> <out_merged.safetensors> [--lora-scale F]")
         println("")
         println("Bake a PEFT SafeTensors LoRA adapter into F32 base weights.")
         << 0
     }
     if c == "train-lora" {
-        println("Usage: xllm train-lora <base_model> [prompt|ids:...] <out_adapter.safetensors> [options...]")
+        println("Usage: xullm train-lora <base_model> [prompt|ids:...] <out_adapter.safetensors> [options...]")
         println("")
         println("Run supervised LoRA fine-tuning (SFT) on CPU in F32 and export PEFT SafeTensors.")
         println("")
@@ -14699,7 +14699,7 @@ fn print_cmd_help(cmd &string) int {
         << 0
     }
     if c == "train-dpo" {
-        println("Usage: xllm train-dpo <base_model> <pairs_jsonl|prompt|chosen|rejected> <out_adapter.safetensors> [options...]")
+        println("Usage: xullm train-dpo <base_model> <pairs_jsonl|prompt|chosen|rejected> <out_adapter.safetensors> [options...]")
         println("")
         println("Run Direct Preference Optimization (DPO) LoRA training.")
         println("")
@@ -14713,7 +14713,7 @@ fn print_cmd_help(cmd &string) int {
         << 0
     }
     if c == "train-grpo" {
-        println("Usage: xllm train-grpo <base_model> <groups_jsonl> <out_adapter.safetensors> [options...]")
+        println("Usage: xullm train-grpo <base_model> <groups_jsonl> <out_adapter.safetensors> [options...]")
         println("")
         println("Run Group Relative Policy Optimization (GRPO) LoRA training.")
         println("")
@@ -14728,7 +14728,7 @@ fn print_cmd_help(cmd &string) int {
         << 0
     }
     if c == "train-rlvr" {
-        println("Usage: xllm train-rlvr <base_model> <tasks_jsonl> <out_adapter.safetensors> [options...]")
+        println("Usage: xullm train-rlvr <base_model> <tasks_jsonl> <out_adapter.safetensors> [options...]")
         println("")
         println("Run online RL with Verifiable Rewards (RLVR) LoRA training.")
         println("")
@@ -14744,7 +14744,7 @@ fn print_cmd_help(cmd &string) int {
         << 0
     }
     if c == "train-distill" {
-        println("Usage: xllm train-distill <student_model> [prompt|ids:...] <out_adapter.safetensors> --teacher <teacher_model> [options...]")
+        println("Usage: xullm train-distill <student_model> [prompt|ids:...] <out_adapter.safetensors> --teacher <teacher_model> [options...]")
         println("")
         println("Run logit-distillation LoRA training from a teacher model.")
         println("")
@@ -14757,19 +14757,19 @@ fn print_cmd_help(cmd &string) int {
         << 0
     }
     if c == "help" {
-        println("Usage: xllm help [command]")
+        println("Usage: xullm help [command]")
         println("")
         println("Show general help or detailed help for a specific command.")
         << 0
     }
     if c == "version" {
-        println("Usage: xllm version")
+        println("Usage: xullm version")
         println("")
-        println("Print xllm version information.")
+        println("Print xullm version information.")
         << 0
     }
-    eprintln("xllm: unknown command '" + c + "'")
-    eprintln("Run 'xllm help' to see available commands.")
+    eprintln("xullm: unknown command '" + c + "'")
+    eprintln("Run 'xullm help' to see available commands.")
     << 1
 }
 
@@ -15213,21 +15213,21 @@ fn main() int {
         << 0
     }
     if want_version || (args.len >= 1 && args[0] == "version") {
-        println("xllm " + XLLM_VERSION)
+        println("xullm " + XULLM_VERSION)
         << 0
     }
     if args.len >= 1 && args[0] == "models" {
         << models.run_models_cmd(&args, &models_dir_arg)
     }
     if args.len < 2 {
-        eprintln("usage: xllm <verify|verify-f32act|bench|bench-f32act|generate|perplexity|inspect|merge-lora|quantize|models|serve|train-lora|train-dpo|train-grpo|train-rlvr|train-distill> <model> ... [--ctx N] [--kv-dtype D] [--rope-type auto|norm|neox] [--lora PATH] [--lora-scale F] [--draft PATH] [--draft-k N]")
-        eprintln("Run 'xllm help' for all commands and options.")
+        eprintln("usage: xullm <verify|verify-f32act|bench|bench-f32act|generate|perplexity|inspect|merge-lora|quantize|models|serve|train-lora|train-dpo|train-grpo|train-rlvr|train-distill> <model> ... [--ctx N] [--kv-dtype D] [--rope-type auto|norm|neox] [--lora PATH] [--lora-scale F] [--draft PATH] [--draft-k N]")
+        eprintln("Run 'xullm help' for all commands and options.")
         << 1
     }
     mode := args[0]
     if mode == "quantize" {
         if args.len < 3 {
-            eprintln("usage: xllm quantize <in.safetensors|in.gguf|hf_dir> <out.gguf> [--type q4_0|q8_0|q4_k|q5_k|q6_k|q4_k_m|q5_k_m]")
+            eprintln("usage: xullm quantize <in.safetensors|in.gguf|hf_dir> <out.gguf> [--type q4_0|q8_0|q4_k|q5_k|q6_k|q4_k_m|q5_k_m]")
             << 1
         }
         in_sf := args[1]
@@ -15665,7 +15665,7 @@ fn main() int {
 
     if mode == "merge-lora" {
         if args.len < 4 {
-            eprintln("usage: xllm merge-lora <base.safetensors> <lora_path> <out_merged.safetensors> [--lora-scale F]")
+            eprintln("usage: xullm merge-lora <base.safetensors> <lora_path> <out_merged.safetensors> [--lora-scale F]")
             << 1
         }
         if !model.lora.active {
@@ -15684,7 +15684,7 @@ fn main() int {
 
     if mode == "train-grpo" {
         if args.len < 4 {
-            eprintln("usage: xllm train-grpo <base_model> <groups_jsonl> <out_adapter.safetensors> [--clip-eps 0.2] [--kl-beta 0.04] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
+            eprintln("usage: xullm train-grpo <base_model> <groups_jsonl> <out_adapter.safetensors> [--clip-eps 0.2] [--kl-beta 0.04] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
             << 1
         }
         grpo_ds := args[2]
@@ -15706,7 +15706,7 @@ fn main() int {
 
     if mode == "train-rlvr" {
         if args.len < 4 {
-            eprintln("usage: xllm train-rlvr <base_model> <tasks_jsonl> <out_adapter.safetensors> [--verifier contains|exact|json|math] [--group-size 4] [--gen-tokens 8] [--temp 800] [--clip-eps 0.2] [--kl-beta 0.04] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
+            eprintln("usage: xullm train-rlvr <base_model> <tasks_jsonl> <out_adapter.safetensors> [--verifier contains|exact|json|math] [--group-size 4] [--gen-tokens 8] [--temp 800] [--clip-eps 0.2] [--kl-beta 0.04] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
             << 1
         }
         rlvr_ds := args[2]
@@ -15729,7 +15729,7 @@ fn main() int {
 
     if mode == "train-distill" {
         if args.len < 4 && (dataset_arg.len == 0 || args.len < 3) {
-            eprintln("usage: xllm train-distill <student_model> [prompt|ids:...] <out_adapter.safetensors> --teacher <teacher_model> [--dataset path.jsonl] [--distill-temp 2.0] [--distill-alpha 0.5] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
+            eprintln("usage: xullm train-distill <student_model> [prompt|ids:...] <out_adapter.safetensors> --teacher <teacher_model> [--dataset path.jsonl] [--distill-temp 2.0] [--distill-alpha 0.5] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
             << 1
         }
         $samples := []SftSample{}
@@ -15765,7 +15765,7 @@ fn main() int {
 
     if mode == "perplexity" {
         if args.len < 3 {
-            eprintln("usage: xllm perplexity <model> <prompt|ids:...|@filepath> [--ctx N] [--stride N]")
+            eprintln("usage: xullm perplexity <model> <prompt|ids:...|@filepath> [--ctx N] [--stride N]")
             << 1
         }
         $src_text := args[2] + ""
@@ -15793,7 +15793,7 @@ fn main() int {
 
     if mode == "train-dpo" {
         if args.len < 4 {
-            eprintln("usage: xllm train-dpo <base_model> <pairs_jsonl|prompt|chosen|rejected> <out_adapter.safetensors> [--dpo-beta 0.1] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
+            eprintln("usage: xullm train-dpo <base_model> <pairs_jsonl|prompt|chosen|rejected> <out_adapter.safetensors> [--dpo-beta 0.1] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
             << 1
         }
         dpo_spec := args[2]
@@ -15815,7 +15815,7 @@ fn main() int {
 
     if mode == "train-lora" {
         if args.len < 4 && (dataset_arg.len == 0 || args.len < 3) {
-            eprintln("usage: xllm train-lora <base_model> [prompt|ids:...] <out_adapter.safetensors> [--dataset path.jsonl] [--grad-accum K] [--warmup-steps W] [--lr-schedule constant|cosine] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
+            eprintln("usage: xullm train-lora <base_model> [prompt|ids:...] <out_adapter.safetensors> [--dataset path.jsonl] [--grad-accum K] [--warmup-steps W] [--lr-schedule constant|cosine] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
             << 1
         }
         $samples := []SftSample{}
@@ -15852,7 +15852,7 @@ fn main() int {
 
     if mode == "generate" {
         if args.len < 3 {
-            eprintln("usage: xllm generate <model> <prompt|ids:...> [max_tokens] [temp_milli] [top_k]")
+            eprintln("usage: xullm generate <model> <prompt|ids:...> [max_tokens] [temp_milli] [top_k]")
             << 1
         }
         prompt_ids := encode_prompt(&model, &args[2])
@@ -16107,7 +16107,7 @@ fn main() int {
                             seed, ignore_eos, &img_pol)
     }
 
-    eprintln("xllm: unknown command '" + mode + "'")
-    eprintln("Run 'xllm help' to see available commands.")
+    eprintln("xullm: unknown command '" + mode + "'")
+    eprintln("Run 'xullm help' to see available commands.")
     << 1
 }

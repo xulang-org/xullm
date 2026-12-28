@@ -1,8 +1,8 @@
-# `xllm` — 纯 Xu 本地 LLM 推理与服务引擎
+# `xullm` — 纯 Xu 本地 LLM 推理与服务引擎
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [官网](https://xllm.xulang.org/zh/)
+[English](README.md) · [简体中文](README.zh-CN.md) · [官网](https://xullm.xulang.org/zh/)
 
-`xllm`（`github.com/xulang-org/xllm`）是从原 `examples/llm_engine` 独立出的纯 Xu 本地大模型推理、服务、离线量化、多模态视觉（VLM）、语法约束解码与 LoRA 后训练引擎，直接编译为原生机器码（`arm64` / `x86_64`），零 C/C++ 推理运行时依赖。
+`xullm`（`github.com/xulang-org/xullm`）是从原 `examples/llm_engine` 独立出的纯 Xu 本地大模型推理、服务、离线量化、多模态视觉（VLM）、语法约束解码与 LoRA 后训练引擎，直接编译为原生机器码（`arm64` / `x86_64`），零 C/C++ 推理运行时依赖。
 
 它提供类似 `llama.cpp` 的单二进制 CLI 与兼容 OpenAI / Anthropic / Responses / Ollama 的 HTTP/SSE 服务，底层直接复用 Xu 标准库 `#tensor`、`#sync/pool`、`#net/http`、`#image` 以及编译器 MIR 张量融合（`--tensor-fusion --tensor-fast-math`）；底层张量原语保留在 `xu/src/tensor`，GPU 后端保留在 `packages/gpu` 与 `packages/llm_metal`。
 
@@ -28,19 +28,19 @@ make build
 make test
 ```
 
-- `make build`：启用 `--tensor-fusion --tensor-fast-math` 编译 `build/xllm`。
-- `make build-strict`：仅启用 `--tensor-fusion` 编译严格浮点模式 `build/xllm-strict`。
+- `make build`：启用 `--tensor-fusion --tensor-fast-math` 编译 `build/xullm`。
+- `make build-strict`：仅启用 `--tensor-fusion` 编译严格浮点模式 `build/xullm-strict`。
 - `make bench-cpp`：与 Clang C++（`-O3` / `-O3 -ffast-math`）进行同构推理基准对比。
 - `make bench-llamacpp MODEL=/path/to/model.gguf`：与 `llama.cpp` 对比分词、贪婪解码一致性、吞吐与内存占用。
 
 ## 常用子命令
 
 ```sh
-./build/xllm help [command]
-./build/xllm <command> --help
-./build/xllm --version
+./build/xullm help [command]
+./build/xullm <command> --help
+./build/xullm --version
 
-./build/xllm <verify|verify-f32act|bench|bench-f32act|generate|perplexity|inspect|merge-lora|quantize|models|serve|train-lora|train-dpo|train-grpo|train-rlvr|train-distill> <model_dir|model.safetensors|model.gguf> [args...] \
+./build/xullm <verify|verify-f32act|bench|bench-f32act|generate|perplexity|inspect|merge-lora|quantize|models|serve|train-lora|train-dpo|train-grpo|train-rlvr|train-distill> <model_dir|model.safetensors|model.gguf> [args...] \
   [--ctx N] [--stride N] [--kv-dtype f32|f16|bf16|q8_0|fp8_e4m3fn|...] [--threads N] [--rope-type auto|norm|neox] [--max-slots N] [--api-key K] \
   [--lora PATH] [--lora-scale F] [--draft PATH] [--draft-k N] [--grammar PATH_OR_GBNF] [--json-schema PATH_OR_JSON] [--gbnf-max-branches N] [--models-dir DIR] \
   [--mmproj PATH] [--image PATH_OR_URL_OR_DATA_URI] [--allow-private-image-urls] [--block-private-image-urls] [--disable-remote-image-urls] \
@@ -50,7 +50,7 @@ make test
 
 ## 已知边界
 
-- **CPU + Apple Metal GPU 执行**：`xllm` 支持 `#sync/pool` 多线程与 `#tensor` MIR SIMD 融合 CPU 推理，并内置纯 Xu Apple Silicon Metal GPU 卸载（`--gpu` / `-ngl N`，见 `gpu_metal/`）。NVIDIA CUDA 与 Vulkan 后端仍位于 `packages/gpu` 与 `packages/llm_metal`。
+- **CPU + Apple Metal GPU 执行**：`xullm` 支持 `#sync/pool` 多线程与 `#tensor` MIR SIMD 融合 CPU 推理，并内置纯 Xu Apple Silicon Metal GPU 卸载（`--gpu` / `-ngl N`，见 `gpu_metal/`）。NVIDIA CUDA 与 Vulkan 后端仍位于 `packages/gpu` 与 `packages/llm_metal`。
 - **不支持的 imatrix 类型**：暂不支持 `IQ1`–`IQ4` imatrix 量化格式。
 - **CPU `f32` LoRA 训练**：后训练子命令仅在 CPU 上以 `f32` 更新 LoRA 适配器。
 

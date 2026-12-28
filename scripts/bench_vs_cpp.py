@@ -14,9 +14,9 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_xllm import (
+from test_xullm import (
     CFG as SMALL_CFG,
-    XLLM_ROOT,
+    XULLM_ROOT,
     build,
     default_compiler,
     generate_weight_dict,
@@ -929,7 +929,7 @@ def main():
     parser.add_argument("--compiler", type=Path, default=default_compiler())
     args = parser.parse_args()
     compiler = args.compiler.resolve()
-    xu_src = XLLM_ROOT / "main.xu"
+    xu_src = XULLM_ROOT / "main.xu"
 
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)

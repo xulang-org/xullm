@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import test_xllm as tx
+import test_xullm as tx
 
 
 def max_seq_logit_diff(seq_a, seq_b):
@@ -181,13 +181,13 @@ def bench_one(exe, model_path, mode_args, bench_cmd="bench"):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Verify & benchmark Metal GPU backend in xllm.")
-    parser.add_argument("--exe", type=Path, default=tx.XLLM_ROOT / "build/xllm")
+    parser = argparse.ArgumentParser(description="Verify & benchmark Metal GPU backend in xullm.")
+    parser.add_argument("--exe", type=Path, default=tx.XULLM_ROOT / "build/xullm")
     args = parser.parse_args()
     exe = args.exe.resolve()
     assert exe.is_file(), f"Missing executable: {exe}"
 
-    with tempfile.TemporaryDirectory(prefix="xllm_metal_") as td:
+    with tempfile.TemporaryDirectory(prefix="xullm_metal_") as td:
         work = Path(td)
         tensors = tx.generate_weight_dict(tx.CFG)
 

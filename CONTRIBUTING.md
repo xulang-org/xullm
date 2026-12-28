@@ -1,6 +1,6 @@
-# Contributing to `xllm`
+# Contributing to `xullm`
 
-Thank you for your interest in contributing to `xllm`!
+Thank you for your interest in contributing to `xullm`!
 
 This repository is open to community Pull Requests and follows the [XU GitHub Repository Rules](https://github.com/xulang-org/xulang-org/blob/main/.github/REPOSITORY_RULES.md) and [XU Coding Standards](https://github.com/xulang-org/xu/blob/main/.github/XU_CODING_STANDARDS.md).
 

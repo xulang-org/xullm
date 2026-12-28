@@ -1,6 +1,6 @@
 @gpu_metal
 
-// Pure-Xu Apple Silicon Metal Shading Language (MSL) compute kernels for xllm.
+// Pure-Xu Apple Silicon Metal Shading Language (MSL) compute kernels for xullm.
 // Buffer binding contract (matching #internal/platform/macos_metal_passes.xu):
 //   [[buffer(0)]]         : constant Uniform& p
 //   [[buffer(1 .. R)]]    : read storage buffers (pass.read_buffer(0..R-1, &buf))

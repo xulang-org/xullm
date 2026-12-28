@@ -25,6 +25,6 @@ jobs:
   pages:
     uses: xulang-org/xulang-org/.github/workflows/subsite-cf-pages.yml@main
     with:
-      project_name: xulang-xllm
+      project_name: xulang-xullm
       branch_name: ${{ github.ref_name }}
     secrets: inherit

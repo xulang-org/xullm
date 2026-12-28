@@ -2,7 +2,7 @@
 
 > **Maintenance Rule**: This file is audited and updated before every release (and whenever new algorithms, papers, protocols, or technical standards are introduced).
 
-`xllm` (`github.com/xulang-org/xllm`) builds on foundational research in Transformer architectures, efficient attention and KV caching, quantization, multimodal vision-language models, tokenization, and post-training optimization.
+`xullm` (`github.com/xulang-org/xullm`) builds on foundational research in Transformer architectures, efficient attention and KV caching, quantization, multimodal vision-language models, tokenization, and post-training optimization.
 
 ## Core Architectures & Attention
 

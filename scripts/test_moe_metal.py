@@ -11,7 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_gemma4 as tg4
-import test_xllm as tx
+import test_xullm as tx
 
 
 def parse_kv(stdout: str) -> dict:
@@ -189,10 +189,10 @@ def verify_case(exe: str, model_path: Path, name: str, cache_slots_list):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--exe", default="build/xllm")
+    ap.add_argument("--exe", default="build/xullm")
     args = ap.parse_args()
 
-    with tempfile.TemporaryDirectory(prefix="xllm_moe_metal_") as td:
+    with tempfile.TemporaryDirectory(prefix="xullm_moe_metal_") as td:
         tmp = Path(td)
         m1 = tmp / "qwen2moe_q4k.gguf"
         build_synth_moe_gguf(

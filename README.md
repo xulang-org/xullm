@@ -1,8 +1,8 @@
-# `xllm` — Pure-Xu Local LLM Inference & Serving Engine
+# `xullm` — Pure-Xu Local LLM Inference & Serving Engine
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Website](https://xllm.xulang.org)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Website](https://xullm.xulang.org)
 
-`xllm` (`github.com/xulang-org/xllm`) is a standalone, zero-C/C++-runtime LLM inference, serving, quantization, multimodal vision, structured decoding, and LoRA post-training engine written in pure Xu, compiled to native machine code (`arm64` / `x86_64`).
+`xullm` (`github.com/xulang-org/xullm`) is a standalone, zero-C/C++-runtime LLM inference, serving, quantization, multimodal vision, structured decoding, and LoRA post-training engine written in pure Xu, compiled to native machine code (`arm64` / `x86_64`).
 
 It provides a `llama.cpp`-style single-binary CLI and OpenAI/Anthropic/Ollama-compatible HTTP server built directly on Xu's lower-level `#tensor`, `#sync/pool`, `#net/http`, `#image`, and MIR tensor-fusion infrastructure (`--tensor-fusion --tensor-fast-math`). Lower-level tensor primitives remain in `xu/src/tensor` and GPU backends remain in `packages/gpu` / `packages/llm_metal`.
 
@@ -30,19 +30,19 @@ make test
 
 Build options:
 
-- `make build` compiles `build/xllm` with `--tensor-fusion --tensor-fast-math`.
-- `make build-strict` compiles `build/xllm-strict` with `--tensor-fusion` (strict IEEE rounding).
-- `make bench-cpp` compares `xllm` against Clang C++ (`-O3` / `-O3 -ffast-math`).
+- `make build` compiles `build/xullm` with `--tensor-fusion --tensor-fast-math`.
+- `make build-strict` compiles `build/xullm-strict` with `--tensor-fusion` (strict IEEE rounding).
+- `make bench-cpp` compares `xullm` against Clang C++ (`-O3` / `-O3 -ffast-math`).
 - `make bench-llamacpp MODEL=/path/to/model.gguf` compares tokenizer, greedy parity, throughput, load time, and memory footprint against `llama.cpp`.
 
 ## CLI Usage
 
 ```sh
-./build/xllm help [command]
-./build/xllm <command> --help
-./build/xllm --version
+./build/xullm help [command]
+./build/xullm <command> --help
+./build/xullm --version
 
-./build/xllm <verify|verify-f32act|bench|bench-f32act|generate|perplexity|inspect|merge-lora|quantize|models|serve|train-lora|train-dpo|train-grpo|train-rlvr|train-distill> <model_dir|model.safetensors|model.gguf> [args...] \
+./build/xullm <verify|verify-f32act|bench|bench-f32act|generate|perplexity|inspect|merge-lora|quantize|models|serve|train-lora|train-dpo|train-grpo|train-rlvr|train-distill> <model_dir|model.safetensors|model.gguf> [args...] \
   [--ctx N] [--stride N] [--kv-dtype f32|f16|bf16|q8_0|fp8_e4m3fn|...] [--threads N] [--rope-type auto|norm|neox] [--max-slots N] [--api-key K] \
   [--lora PATH] [--lora-scale F] [--draft PATH] [--draft-k N] [--grammar PATH_OR_GBNF] [--json-schema PATH_OR_JSON] [--gbnf-max-branches N] [--models-dir DIR] \
   [--mmproj PATH] [--image PATH_OR_URL_OR_DATA_URI] [--allow-private-image-urls] [--block-private-image-urls] [--disable-remote-image-urls] \
@@ -61,7 +61,7 @@ Build options:
 
 ## Known Limitations
 
-- **CPU + Apple Metal GPU execution**: `xllm` runs multi-threaded on CPU (`--threads N` via `#sync/pool` + `#tensor` MIR SIMD fusion) and supports pure-Xu Apple Silicon Metal GPU offload (`--gpu` / `-ngl N` via `gpu_metal`). NVIDIA CUDA and Vulkan GPU backends remain in `packages/gpu` and `packages/llm_metal`.
+- **CPU + Apple Metal GPU execution**: `xullm` runs multi-threaded on CPU (`--threads N` via `#sync/pool` + `#tensor` MIR SIMD fusion) and supports pure-Xu Apple Silicon Metal GPU offload (`--gpu` / `-ngl N` via `gpu_metal`). NVIDIA CUDA and Vulkan GPU backends remain in `packages/gpu` and `packages/llm_metal`.
 - **Unsupported legacy/imatrix GGUF types**: `IQ1`–`IQ4` imatrix GGUF types are not supported.
 - **CPU `f32` LoRA training only**: Post-training subcommands update LoRA adapters in `f32` on CPU (no distributed or GPU training).
 
