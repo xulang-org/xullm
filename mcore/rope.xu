@@ -1,0 +1,92 @@
+@mcore
+
+#math
+
+pub fn build_rope_tables_with_freqs(rope_dim int, max_seq_len int, rope_theta f64, rope_freq_scale f64,
+                                    scaling_type string, orig_ctx int, beta_fast f64, beta_slow f64, attn_factor f64,
+                                    freq_factors &[]f32, rope_cos $&[]f32, rope_sin $&[]f32) {
+    half := rope_dim / 2
+    if max_seq_len * half > 0 {
+        rope_cos.reserve(max_seq_len * half)
+        rope_sin.reserve(max_seq_len * half)
+    }
+    $scale := rope_freq_scale
+    if scale <= 0.0 { scale = 1.0 }
+    log_theta := math.log(rope_theta)
+    use_yarn := scaling_type == "yarn" && scale > 1.0 && orig_ctx > 0 && beta_fast > 0.0 && beta_slow > 0.0
+    $inv_freqs := []f64{}
+    $mscale := 1.0
+    if use_yarn {
+        two_pi := 6.283185307179586
+        $low := (f64(rope_dim) * math.log(f64(orig_ctx) / (beta_fast * two_pi))) / (2.0 * log_theta)
+        $high := (f64(rope_dim) * math.log(f64(orig_ctx) / (beta_slow * two_pi))) / (2.0 * log_theta)
+        if low < 0.0 { low = 0.0 }
+        if high > f64(half - 1) { high = f64(half - 1) }
+        if high <= low { high = low + 0.001 }
+        mscale = attn_factor
+        if mscale <= 0.0 {
+            mscale = 0.1 * math.log(scale) + 1.0
+        }
+        for j in 0:half {
+            f_ext := math.exp(-log_theta * (f64(2 * j) / f64(rope_dim)))
+            f_int := f_ext / scale
+            $ramp := (f64(j) - low) / (high - low)
+            if ramp < 0.0 { ramp = 0.0 }
+            if ramp > 1.0 { ramp = 1.0 }
+            gamma := 1.0 - ramp
+            inv_freqs.push((1.0 - gamma) * f_int + gamma * f_ext)
+        }
+    }
+    for pos in 0:max_seq_len {
+        for j in 0:half {
+            $ff := 1.0
+            if j < freq_factors.len { ff = f64(freq_factors[j]) }
+            if ff >= 1e20 || ff <= 0.0 {
+                if use_yarn {
+                    rope_cos.push(f32(mscale))
+                } else {
+                    rope_cos.push(f32(1.0))
+                }
+                rope_sin.push(f32(0.0))
+            } else if use_yarn {
+                angle := (f64(pos) * inv_freqs[j]) / ff
+                rope_cos.push(f32(math.cos(angle) * mscale))
+                rope_sin.push(f32(math.sin(angle) * mscale))
+            } else {
+                freq := math.exp(-log_theta * (f64(2 * j) / f64(rope_dim)))
+                angle := ((f64(pos) / scale) * freq) / ff
+                rope_cos.push(f32(math.cos(angle)))
+                rope_sin.push(f32(math.sin(angle)))
+            }
+        }
+    }
+}
+
+pub fn build_rope_tables(rope_dim int, max_seq_len int, rope_theta f64, rope_freq_scale f64,
+                         scaling_type string, orig_ctx int, beta_fast f64, beta_slow f64, attn_factor f64,
+                         rope_cos $&[]f32, rope_sin $&[]f32) {
+    empty_ff := []f32{}
+    build_rope_tables_with_freqs(rope_dim, max_seq_len, rope_theta, rope_freq_scale, scaling_type, orig_ctx, beta_fast, beta_slow, attn_factor, &empty_ff, rope_cos, rope_sin)
+}
+
+pub fn rebuild_model_rope(m $&Model, use_neox bool) {
+    $rd := m.cfg.rope_dim
+    if rd <= 0 { rd = m.cfg.head_dim }
+    m.cfg.rope_interleaved = !use_neox
+    $rc := []f32{}
+    $rs := []f32{}
+    build_rope_tables_with_freqs(rd, m.cfg.max_seq_len, m.cfg.rope_theta, m.cfg.rope_freq_scale,
+                                 m.cfg.rope_scaling_type, m.cfg.rope_yarn_orig_ctx,
+                                 m.cfg.rope_yarn_beta_fast, m.cfg.rope_yarn_beta_slow,
+                                 m.cfg.rope_yarn_attn_factor, &m.rope_freqs_full, $&rc, $&rs)
+    m.rope_cos = ~rc
+    m.rope_sin = ~rs
+    if m.cfg.is_gemma4 && m.cfg.rope_dim_swa >= 2 {
+        $rcs := []f32{}
+        $rss := []f32{}
+        build_rope_tables(m.cfg.rope_dim_swa, m.cfg.max_seq_len, m.cfg.rope_theta_swa, 1.0,
+                          "", 0, 0.0, 0.0, 0.0, $&rcs, $&rss)
+        m.rope_cos_swa = ~rcs
+        m.rope_sin_swa = ~rss
+    }
+}

@@ -1,0 +1,307 @@
+@loader
+
+#common
+#encoding/json
+#errors
+#mcore
+#os/mmap as mmap
+#tensor
+
+// Nonnegative matrix offsets index the f32 arena. Negative offsets encode
+// -1 minus the index of a matrix in the compact arena.
+pub fn append_f32_segment(data &string, start int, count int, out $&[]f32) {
+    for i in 0:count {
+        out.push(common.from_bits(common.read_u32_le(data, start + 4 * i)))
+    }
+}
+
+fn validate_safetensor_entry(doc &json.Doc, root int, name &string, shape &[]int,
+                             avail_len int, start_out $&int, stop_out $&int) tensor.DType {
+    entry := doc.get(root, (*name) + "")
+    dtype_name := doc.as_string(doc.get(entry, "dtype")) >>>
+    dtype := tensor.safetensors_dtype(&dtype_name) >>> (err) {
+        >> errors.new((*name) + ": " + err.msg())
+    }
+    dimensions := doc.get(entry, "shape")
+    if !doc.is_list(dimensions) || doc.count(dimensions) != shape.len {
+        >> errors.new("tensor rank mismatch for " + (*name))
+    }
+    for axis in 0:shape.len {
+        dim := doc.as_int(doc.at(dimensions, axis)) >>>
+        if dim != shape[axis] { >> errors.new("tensor shape mismatch for " + (*name)) }
+    }
+    offs := doc.get(entry, "data_offsets")
+    if !doc.is_list(offs) || doc.count(offs) != 2 { >> errors.new("bad tensor offsets for " + (*name)) }
+    start := doc.as_int(doc.at(offs, 0)) >>>
+    stop := doc.as_int(doc.at(offs, 1)) >>>
+    if start < 0 || stop < start || stop > avail_len {
+        >> errors.new("tensor data outside file for " + (*name))
+    }
+    *start_out = start
+    *stop_out = stop
+    << dtype
+}
+
+fn safetensor_view(data &string, base int, doc &json.Doc, root int,
+                   name &string, shape &[]int) tensor.TensorView {
+    $start := 0
+    $stop := 0
+    dtype := validate_safetensor_entry(doc, root, name, shape, data.len - base, $&start, $&stop) >>>
+    view := tensor.contiguous_view(dtype, shape, base + start, base + stop) >>> (err) {
+        >> errors.new((*name) + ": " + err.msg())
+    }
+    if view.storage_end() != base + stop { >> errors.new("tensor byte length mismatch for " + (*name)) }
+    << view
+}
+
+fn safetensor_mmap_view(mp &mmap.Mapping, base int, doc &json.Doc, root int,
+                        name &string, shape &[]int, start_out $&int, stop_out $&int) tensor.TensorView {
+    $start := 0
+    $stop := 0
+    dtype := validate_safetensor_entry(doc, root, name, shape, mp.len() - base, $&start, $&stop) >>>
+    blen := stop - start
+    view := tensor.contiguous_view(dtype, shape, 0, blen) >>> (err) {
+        >> errors.new((*name) + ": " + err.msg())
+    }
+    if view.storage_end() != blen { >> errors.new("tensor byte length mismatch for " + (*name)) }
+    *start_out = base + start
+    *stop_out = base + stop
+    << view
+}
+
+fn load_tensor_slice(data &string, base int, doc &json.Doc, root int, name string, expected_len int) []f32 {
+    shape := [expected_len]
+    view := safetensor_view(data, base, doc, root, &name, &shape) >>>
+    $out := []f32{}
+    out.reserve(expected_len)
+    _ := view.append_f32(data, $&out) >>>
+    << out
+}
+
+fn load_tensor_slice_mmap(mp &mmap.Mapping, base int, doc &json.Doc, root int, name string, expected_len int) []f32 {
+    shape := [expected_len]
+    $abs_start := 0
+    $abs_stop := 0
+    view := safetensor_mmap_view(mp, base, doc, root, &name, &shape, $&abs_start, $&abs_stop) >>>
+    if view.dtype().is_f32() {
+        $out := common.alloc_zeros(expected_len)
+        _ := mp.read_f32_slice_le(abs_start, $&out, 0, expected_len) >>>
+        << out
+    }
+    s := mp.string_at(abs_start, abs_stop - abs_start) >>>
+    $out := []f32{}
+    out.reserve(expected_len)
+    _ := view.append_f32(&s, $&out) >>>
+    << out
+}
+
+fn append_compact(view &tensor.TensorView, data &string, shape &[]int, arena $&mcore.CompactWeights) int {
+    start := arena.data.len
+    bytes := (*data)[view.storage_start():view.storage_end()]
+    backing := $&arena.data
+    backing.push_str(bytes)
+    stored := tensor.contiguous_view(view.dtype(), shape, start, arena.data.len) >>>
+    index := arena.views.len
+    blen := arena.data.len - start
+    arena.views.push(stored)
+    arena.kinds.push(common.COMPACT_DENSE)
+    arena.raw_map_idx.push(-1)
+    arena.raw_starts.push(start)
+    arena.raw_byte_lens.push(blen)
+    arena.total_bytes += blen
+    arena.raw_rows.push(0)
+    arena.raw_cols.push(0)
+    << -1 - index
+}
+
+fn append_tensor(data &string, base int, doc &json.Doc, root int, name string,
+                 rows int, columns int, arena $&[]f32, compact $&mcore.CompactWeights) int {
+    shape := [rows, columns]
+    view := safetensor_view(data, base, doc, root, &name, &shape) >>>
+    if !view.dtype().is_f32() { << append_compact(&view, data, &shape, compact) >>> }
+    offset := arena.len
+    append_f32_segment(data, view.storage_start(), view.element_count(), arena)
+    << offset
+}
+
+fn append_tensor_mmap(mp &mmap.Mapping, base int, doc &json.Doc, root int, name string,
+                      rows int, columns int, arena $&[]f32, compact $&mcore.CompactWeights) int {
+    shape := [rows, columns]
+    $abs_start := 0
+    $abs_stop := 0
+    view := safetensor_mmap_view(mp, base, doc, root, &name, &shape, $&abs_start, $&abs_stop) >>>
+    if !view.dtype().is_f32() {
+        blen := abs_stop - abs_start
+        index := compact.views.len
+        compact.views.push(view)
+        compact.kinds.push(common.COMPACT_DENSE)
+        compact.raw_map_idx.push(0)
+        compact.raw_starts.push(abs_start)
+        compact.raw_byte_lens.push(blen)
+        compact.total_bytes += blen
+        compact.raw_rows.push(rows)
+        compact.raw_cols.push(columns)
+        << -1 - index
+    }
+    offset := arena.len
+    n_elems := view.element_count()
+    arena.resize_zero(offset + n_elems)
+    _ := mp.read_f32_slice_le(abs_start, arena, offset, n_elems) >>>
+    << offset
+}
+
+fn st_load_1d(is_mmap bool, data &string, maps &[]mmap.Mapping, base int,
+              doc &json.Doc, root int, name string, expected_len int) []f32 {
+    if is_mmap {
+        << load_tensor_slice_mmap(&maps[0], base, doc, root, name, expected_len) >>>
+    }
+    << load_tensor_slice(data, base, doc, root, name, expected_len) >>>
+}
+
+fn st_append_2d(is_mmap bool, data &string, maps &[]mmap.Mapping, base int,
+                doc &json.Doc, root int, name string, rows int, cols int,
+                arena $&[]f32, compact $&mcore.CompactWeights) int {
+    if is_mmap {
+        << append_tensor_mmap(&maps[0], base, doc, root, name, rows, cols, arena, compact) >>>
+    }
+    << append_tensor(data, base, doc, root, name, rows, cols, arena, compact) >>>
+}
+
+fn load_model_safetensors_core(is_mmap bool, data &string, maps_in []mmap.Mapping, ctx_limit int) mcore.Model {
+    $maps := maps_in
+    $header_len := 0
+    $header_str := ""
+    if is_mmap {
+        mp := &maps[0]
+        m_len := mp.len()
+        if m_len < 8 { >> errors.new("truncated safetensors file") }
+        header_len = mp.u64_le(0) >>>
+        if header_len <= 0 || header_len > m_len - 8 { >> errors.new("invalid safetensors header length") }
+        header_str = mp.string_at(8, header_len) >>>
+    } else {
+        if data.len < 8 { >> errors.new("truncated safetensors file") }
+        header_len = common.read_u64_le(data, 0)
+        if header_len <= 0 || header_len > data.len - 8 { >> errors.new("invalid safetensors header length") }
+        header_str = (*data)[8:8 + header_len]
+    }
+    doc := json.parse(&header_str) >>>
+    root := doc.root()
+    meta := doc.get(root, "__metadata__")
+
+    dim := common.meta_int(&doc, meta, "dim") >>>
+    hidden_dim := common.meta_int(&doc, meta, "hidden_dim") >>>
+    n_layers := common.meta_int(&doc, meta, "n_layers") >>>
+    n_heads := common.meta_int(&doc, meta, "n_heads") >>>
+    n_kv_heads := common.meta_int(&doc, meta, "n_kv_heads") >>>
+    vocab_size := common.meta_int(&doc, meta, "vocab_size") >>>
+    $max_seq_len := common.meta_int(&doc, meta, "max_seq_len") >>>
+    if ctx_limit > 0 && max_seq_len > ctx_limit { max_seq_len = ctx_limit }
+    rope_theta := f64(common.meta_int(&doc, meta, "rope_theta") >>>)
+    if dim <= 0 || hidden_dim <= 0 || n_layers <= 0 || vocab_size <= 0 || max_seq_len <= 0 {
+        >> errors.new("invalid Safetensors model dimensions")
+    }
+    if n_heads <= 0 || n_kv_heads <= 0 || dim % n_heads != 0 || n_heads % n_kv_heads != 0 {
+        >> errors.new("invalid Safetensors attention head counts")
+    }
+    head_dim := dim / n_heads
+    if head_dim % 2 != 0 { >> errors.new("Safetensors attention head dimensions must be even") }
+    kv_dim := n_kv_heads * head_dim
+
+    $cfg := mcore.default_model_config()
+    cfg.dim = dim
+    cfg.hidden_dim = hidden_dim
+    cfg.n_layers = n_layers
+    cfg.n_heads = n_heads
+    cfg.n_kv_heads = n_kv_heads
+    cfg.head_dim = head_dim
+    cfg.kv_dim = kv_dim
+    cfg.vocab_size = vocab_size
+    cfg.max_seq_len = max_seq_len
+    cfg.rope_theta = rope_theta
+    cfg.rope_dim = head_dim
+    cfg.qk_rope_head_dim = head_dim
+    cfg.v_head_dim = head_dim
+    cfg.q_dim = dim
+
+    base := 8 + header_len
+    $m := mcore.empty_model(cfg)
+    m.eos_ids = [2]
+    m.embed_off = st_append_2d(is_mmap, data, &maps, base, &doc, root, "embed_tokens.weight", vocab_size, dim, $&m.weights, $&m.compact_weights) >>>
+
+    for l in 0:n_layers {
+        prefix := "layers." + str(l) + "."
+        m.attn_norms.push(st_load_1d(is_mmap, data, &maps, base, &doc, root, prefix + "input_layernorm.weight", dim) >>>)
+        m.ffn_norms.push(st_load_1d(is_mmap, data, &maps, base, &doc, root, prefix + "post_attention_layernorm.weight", dim) >>>)
+        m.wq_off.push(st_append_2d(is_mmap, data, &maps, base, &doc, root, prefix + "self_attn.q_proj.weight", dim, dim, $&m.weights, $&m.compact_weights) >>>)
+        m.wk_off.push(st_append_2d(is_mmap, data, &maps, base, &doc, root, prefix + "self_attn.k_proj.weight", kv_dim, dim, $&m.weights, $&m.compact_weights) >>>)
+        m.wv_off.push(st_append_2d(is_mmap, data, &maps, base, &doc, root, prefix + "self_attn.v_proj.weight", kv_dim, dim, $&m.weights, $&m.compact_weights) >>>)
+        m.wo_off.push(st_append_2d(is_mmap, data, &maps, base, &doc, root, prefix + "self_attn.o_proj.weight", dim, dim, $&m.weights, $&m.compact_weights) >>>)
+        m.w1_off.push(st_append_2d(is_mmap, data, &maps, base, &doc, root, prefix + "mlp.gate_proj.weight", hidden_dim, dim, $&m.weights, $&m.compact_weights) >>>)
+        m.w3_off.push(st_append_2d(is_mmap, data, &maps, base, &doc, root, prefix + "mlp.up_proj.weight", hidden_dim, dim, $&m.weights, $&m.compact_weights) >>>)
+        m.w2_off.push(st_append_2d(is_mmap, data, &maps, base, &doc, root, prefix + "mlp.down_proj.weight", dim, hidden_dim, $&m.weights, $&m.compact_weights) >>>)
+    }
+
+    m.final_norm = st_load_1d(is_mmap, data, &maps, base, &doc, root, "norm.weight", dim) >>>
+    m.lm_head_off = st_append_2d(is_mmap, data, &maps, base, &doc, root, "lm_head.weight", vocab_size, dim, $&m.weights, $&m.compact_weights) >>>
+    m.compact_weights.mappings = maps
+    mcore.build_rope_tables(head_dim, max_seq_len, rope_theta, m.cfg.rope_freq_scale, m.cfg.rope_scaling_type, m.cfg.rope_yarn_orig_ctx, m.cfg.rope_yarn_beta_fast, m.cfg.rope_yarn_beta_slow, m.cfg.rope_yarn_attn_factor, $&m.rope_cos, $&m.rope_sin)
+    << m
+}
+
+pub fn load_model_safetensors(data &string, ctx_limit int) mcore.Model {
+    << load_model_safetensors_core(false, data, []mmap.Mapping{}, ctx_limit) >>>
+}
+
+pub fn load_model_safetensors_mmap(maps_in []mmap.Mapping, ctx_limit int) mcore.Model {
+    empty := ""
+    << load_model_safetensors_core(true, &empty, maps_in, ctx_limit) >>>
+}
+
+pub fn read_safetensor_2d(data &string, base int, doc &json.Doc, root int, name &string,
+                          expected_out int, expected_in int, expect_rank_first bool, rank_io $&int) []f32 {
+    entry := doc.get(root, (*name) + "")
+    dtype_name := doc.as_string(doc.get(entry, "dtype")) >>>
+    dtype := tensor.safetensors_dtype(&dtype_name) >>> (err) {
+        >> errors.new((*name) + ": " + err.msg())
+    }
+    dims := doc.get(entry, "shape")
+    if !doc.is_list(dims) || doc.count(dims) != 2 {
+        >> errors.new("lora tensor must be 2D: " + (*name))
+    }
+    d0 := doc.as_int(doc.at(dims, 0)) >>>
+    d1 := doc.as_int(doc.at(dims, 1)) >>>
+    $rank := *rank_io
+    if expect_rank_first {
+        if rank <= 0 { rank = d0 }
+        if d0 != rank || d1 != expected_in {
+            >> errors.new("lora_A shape mismatch for " + (*name))
+        }
+        *rank_io = rank
+    } else {
+        if rank <= 0 { rank = d1 }
+        if d0 != expected_out || d1 != rank {
+            >> errors.new("lora_B shape mismatch for " + (*name))
+        }
+        *rank_io = rank
+    }
+    shape := [d0, d1]
+    offs := doc.get(entry, "data_offsets")
+    if !doc.is_list(offs) || doc.count(offs) != 2 {
+        >> errors.new("bad data_offsets for " + (*name))
+    }
+    start := doc.as_int(doc.at(offs, 0)) >>>
+    stop := doc.as_int(doc.at(offs, 1)) >>>
+    if start < 0 || stop < start || stop > data.len - base {
+        >> errors.new("lora tensor data out of range: " + (*name))
+    }
+    view := tensor.contiguous_view(dtype, &shape, base + start, base + stop) >>> (err) {
+        >> errors.new((*name) + ": " + err.msg())
+    }
+    if view.storage_end() != base + stop {
+        >> errors.new("lora tensor byte size mismatch: " + (*name))
+    }
+    $out := []f32{}
+    out.reserve(d0 * d1)
+    _ := view.append_f32(data, $&out) >>>
+    << out
+}

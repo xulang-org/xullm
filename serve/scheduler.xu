@@ -1,0 +1,973 @@
+@serve
+
+#encoding/json
+#engine
+#gbnf
+#mcore
+#sampler
+#time
+#tokenizer
+#vision
+
+struct SlotMultimodal {
+    text_chunks [][]int
+    img_embeds [][]f32
+}
+
+struct QueuedServeItem {
+    is_embed bool
+    is_chat bool
+    is_anthropic bool
+    is_responses bool
+    is_ollama_gen bool
+    is_ollama_chat bool
+    resp_prefix string
+    req_id string
+    created int
+    prompt_ids []int
+    text_chunks [][]int
+    img_embed_list [][]f32
+    img_tokens int
+    embed_pids [][]int
+    parsed ParsedServeReq
+    reply chan ServeResponse
+    stream_ch chan string
+    cancel_ch chan int
+}
+
+struct ServeSlot {
+    active bool
+    prompt []int
+    pos int
+    gen int
+    max_gen int
+    cur_tok int
+    shared_len int
+    prefilled bool
+    was_prefilled bool
+    temp_milli int
+    topk int
+    topp int
+    minp int
+    rep int
+    pres int
+    freq int
+    rng int
+    ignore_eos bool
+    is_stream bool
+    is_chat bool
+    include_usage bool
+    req_id string
+    created int
+    want_lp bool
+    top_lp int
+    lp_recs []sampler.TokenLogprobRecord
+    json_mode bool
+    json_depth int
+    json_started bool
+    json_in_str bool
+    json_esc bool
+    grammar gbnf.GbnfGrammar
+    gstate gbnf.GbnfState
+    has_tools bool
+    sstate ServeStreamState
+    resp_prefix string
+    stops []string
+    bias_ids []int
+    bias_vals []f32
+    history []int
+    out_ids []int
+    out_text string
+    emitted_len int
+    stop_pad int
+    reply chan ServeResponse
+    stream chan string
+    cancel chan int
+    cached_tokens []int
+    cached_len int
+    mm SlotMultimodal
+    img_tokens int
+}
+
+fn new_serve_slot(seed int, dummy_reply chan ServeResponse,
+                  dummy_stream chan string, dummy_cancel chan int) ServeSlot {
+    << ServeSlot{
+        active: false, prompt: []int{}, pos: 0, gen: 0, max_gen: 0, cur_tok: 0,
+        shared_len: 0, prefilled: false, was_prefilled: false,
+        temp_milli: 0, topk: 40, topp: 1000, minp: 0, rep: 1000, pres: 0, freq: 0,
+        rng: seed, ignore_eos: false, is_stream: false, is_chat: false, include_usage: false,
+        req_id: "", created: 0, want_lp: false, top_lp: 0, lp_recs: []sampler.TokenLogprobRecord{},
+        json_mode: false, json_depth: 0, json_started: false, json_in_str: false, json_esc: false,
+        grammar: gbnf.empty_grammar(), gstate: gbnf.empty_state(),
+        has_tools: false, sstate: new_serve_stream_state(false, false, false, false),
+        resp_prefix: "", stops: []string{}, bias_ids: []int{}, bias_vals: []f32{},
+        history: []int{}, out_ids: []int{}, out_text: "", emitted_len: 0, stop_pad: 0,
+        reply: dummy_reply, stream: dummy_stream, cancel: dummy_cancel,
+        cached_tokens: []int{}, cached_len: 0,
+        mm: SlotMultimodal{text_chunks: [][]int{}, img_embeds: [][]f32{}},
+        img_tokens: 0
+    }
+}
+
+fn cancel_serve_slot(kv $&mcore.PagedKvCache, s int, slot $&ServeSlot, active_count $&int) {
+    mcore.kv_free_slot(kv, s)
+    slot.cached_len = 0
+    slot.active = false
+    *active_count -= 1
+}
+
+fn accept_generated_piece(model &mcore.Model, model_id &string, slot $&ServeSlot,
+                          lp_vec &[]f32, nxt int, finish_reason $&string, cancelled $&bool) bool {
+    if !slot.ignore_eos && mcore.is_eos_token(model, nxt) {
+        *finish_reason = "stop"
+        << true
+    }
+    piece := tokenizer.format_piece(model, nxt)
+    $chunk_lp := ""
+    if slot.want_lp {
+        rec := sampler.record_token_logprob(model, lp_vec, nxt, slot.top_lp)
+        if slot.is_stream {
+            if slot.is_chat {
+                chunk_lp = "{\"content\":[" + sampler.format_chat_lp_item(&rec) + "]}"
+            } else {
+                chunk_lp = "{\"tokens\":[" + json.quote(&rec.token) + "],\"token_logprobs\":[" + rec.logprob + "],\"top_logprobs\":[" + rec.tops_dict + "]}"
+            }
+        }
+        slot.lp_recs.push(rec)
+    }
+    $append_piece := piece + ""
+    $json_done := false
+    if slot.json_mode {
+        cpos := sampler.advance_json_state(&piece, $&slot.json_depth, $&slot.json_started, $&slot.json_in_str, $&slot.json_esc)
+        if cpos > 0 {
+            append_piece = piece[0:cpos]
+            json_done = true
+        }
+    }
+    slot.history.push(nxt)
+    slot.out_ids.push(nxt)
+    slot.out_text = slot.out_text + append_piece
+    stopped := engine.trim_stop_sequence($&slot.out_text, &slot.stops)
+    slot.gen += 1
+    slot.cur_tok = nxt
+    if stopped || json_done {
+        *finish_reason = "stop"
+        << true
+    }
+    if slot.is_stream {
+        safe_end := slot.out_text.len - slot.stop_pad
+        if safe_end > slot.emitted_len {
+            ptoks := slot.prompt.len + slot.img_tokens
+            if !stream_emit_visible_range(slot.is_chat, slot.has_tools, &slot.req_id, slot.created, model_id, ptoks, &slot.out_text, $&slot.emitted_len, safe_end, true, &chunk_lp, $&slot.sstate, slot.stream, slot.cancel) {
+                *cancelled = true
+                << true
+            }
+        }
+    }
+    if slot.gen >= slot.max_gen {
+        *finish_reason = "length"
+        << true
+    }
+    << false
+}
+
+struct SchedCounters {
+    active_count int
+    prefix_cache_hits int
+    prefix_cache_tokens int
+    total_reqs int
+    total_ptoks int
+    total_ctoks int
+    req_seq int
+}
+
+fn finalize_stream_slot(model_id &string, slot $&ServeSlot, finish_reason &string,
+                        ptoks int, ctoks int) {
+    rid := &slot.req_id
+    ts := slot.created
+    empty_lp := ""
+    ss := $&slot.sstate
+    ch := slot.stream
+    cch := slot.cancel
+    $alive := !check_cancelled(cch)
+    if alive && slot.out_text.len > slot.emitted_len {
+        alive = stream_emit_visible_range(slot.is_chat, slot.has_tools, rid, ts, model_id, ptoks, &slot.out_text, $&slot.emitted_len, slot.out_text.len, false, &empty_lp, ss, ch, cch)
+    }
+    if ss.is_ollama_gen {
+        if alive {
+            end_line := "{\"model\":" + json.quote(model_id) + ",\"response\":\"\",\"done\":true,\"done_reason\":" +
+                        json.quote(finish_reason) + ",\"prompt_eval_count\":" + str(ptoks) +
+                        ",\"eval_count\":" + str(ctoks) + "}\n"
+            _ := send_stream_msg(ch, cch, end_line)
+            _ := send_stream_msg(ch, cch, "")
+        }
+    } else if ss.is_ollama_chat {
+        if alive {
+            end_line := "{\"model\":" + json.quote(model_id) + ",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":" +
+                        json.quote(finish_reason) + ",\"prompt_eval_count\":" + str(ptoks) +
+                        ",\"eval_count\":" + str(ctoks) + "}\n"
+            _ := send_stream_msg(ch, cch, end_line)
+            _ := send_stream_msg(ch, cch, "")
+        }
+    } else if ss.is_anthropic {
+        if alive { alive = ant_ensure_start(ss, rid, model_id, ptoks, ch, cch) }
+        if alive { alive = ant_close_open_block(ss, ch, cch) }
+        $ant_stop := "end_turn"
+        if *finish_reason == "length" { ant_stop = "max_tokens" }
+        if slot.has_tools {
+            tcs := tokenizer.extract_tool_calls(&slot.out_text)
+            if tcs.len > 0 {
+                ant_stop = "tool_use"
+                for ti in 0:tcs.len {
+                    if !alive { <- }
+                    tc := &tcs[ti]
+                    ev_s := "content_block_start"
+                    p_s := "{\"type\":\"content_block_start\",\"index\":" + str(ss.ant_block_idx) +
+                           ",\"content_block\":{\"type\":\"tool_use\",\"id\":" + json.quote(&tc.id) +
+                           ",\"name\":" + json.quote(&tc.name) + ",\"input\":{}}}"
+                    alive = send_stream_msg(ch, cch, format_ant_sse_event(&ev_s, &p_s))
+                    if alive {
+                        args_clean := tokenizer.sanitize_json_obj_str(&tc.arguments)
+                        ev_d := "content_block_delta"
+                        p_d := "{\"type\":\"content_block_delta\",\"index\":" + str(ss.ant_block_idx) +
+                               ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":" + json.quote(&args_clean) + "}}"
+                        alive = send_stream_msg(ch, cch, format_ant_sse_event(&ev_d, &p_d))
+                    }
+                    if alive {
+                        ev_e := "content_block_stop"
+                        p_e := "{\"type\":\"content_block_stop\",\"index\":" + str(ss.ant_block_idx) + "}"
+                        alive = send_stream_msg(ch, cch, format_ant_sse_event(&ev_e, &p_e))
+                        ss.ant_block_idx += 1
+                    }
+                }
+            }
+        }
+        if alive {
+            ev_md := "message_delta"
+            p_md := "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":" + json.quote(&ant_stop) +
+                    ",\"stop_sequence\":null},\"usage\":{\"output_tokens\":" + str(ctoks) + "}}"
+            alive = send_stream_msg(ch, cch, format_ant_sse_event(&ev_md, &p_md))
+        }
+        if alive {
+            ev_ms := "message_stop"
+            p_ms := "{\"type\":\"message_stop\"}"
+            _ := send_stream_msg(ch, cch, format_ant_sse_event(&ev_ms, &p_ms))
+            _ := send_stream_msg(ch, cch, "")
+        }
+    } else if ss.is_responses {
+        if alive && slot.has_tools {
+            sp_tc := tokenizer.split_think_text(&slot.out_text)
+            tcs := tokenizer.extract_tool_calls(&sp_tc.content)
+            for ti in 0:tcs.len {
+                if !alive { <- }
+                tc := &tcs[ti]
+                ev_oi := "response.output_item.done"
+                p_oi := "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_" +
+                        str(ti) + "\",\"call_id\":" + json.quote(&tc.id) + ",\"name\":" +
+                        json.quote(&tc.name) + ",\"arguments\":" + json.quote(&tc.arguments) + "}}"
+                alive = send_stream_msg(ch, cch, format_ant_sse_event(&ev_oi, &p_oi))
+            }
+        }
+        if alive {
+            sync_resp := format_responses_sync_body(rid, ts, model_id, &slot.out_text, slot.has_tools, ptoks, ctoks)
+            ev_rc := "response.completed"
+            p_rc := "{\"type\":\"response.completed\",\"response\":" + sync_resp + "}"
+            _ := send_stream_msg(ch, cch, format_ant_sse_event(&ev_rc, &p_rc))
+            _ := send_stream_msg(ch, cch, "")
+        }
+    } else {
+        $eff_finish := (*finish_reason) + ""
+        if alive && slot.is_chat && slot.has_tools {
+            tcs := tokenizer.extract_tool_calls(&slot.out_text)
+            if tcs.len > 0 {
+                eff_finish = "tool_calls"
+                tc_delta := tokenizer.format_tool_calls_array(&tcs, true)
+                alive = send_stream_msg(ch, cch, format_sse_tool_calls_chunk(rid, ts, model_id, &tc_delta))
+            }
+        }
+        if alive {
+            empty := ""
+            alive = send_stream_msg(ch, cch, format_sse_chunk(slot.is_chat, rid, ts, model_id, &empty, eff_finish, &empty_lp))
+        }
+        if alive && slot.include_usage {
+            alive = send_stream_msg(ch, cch, format_sse_usage_chunk(slot.is_chat, rid, ts, model_id, ptoks, ctoks))
+        }
+        if alive {
+            _ := send_stream_msg(ch, cch, "data: [DONE]\n\n")
+            _ := send_stream_msg(ch, cch, "")
+        }
+    }
+}
+
+fn finalize_sync_slot(model_id &string, slot $&ServeSlot, finish_reason &string,
+                      ptoks int, ctoks int) {
+    rid := &slot.req_id
+    ts := slot.created
+    ttoks := ptoks + ctoks
+    ss := $&slot.sstate
+    usage := "\"usage\":{\"prompt_tokens\":" + str(ptoks) + ",\"completion_tokens\":" + str(ctoks) + ",\"total_tokens\":" + str(ttoks) + "}"
+    $lp_field := ""
+    if slot.want_lp {
+        lp_field = ",\"logprobs\":" + sampler.format_slot_logprobs_json(slot.is_chat, &slot.lp_recs)
+    }
+    if ss.is_anthropic {
+        sp := tokenizer.split_think_text(&slot.out_text)
+        $vis_text := sp.content + ""
+        $tcs := []tokenizer.ParsedToolCall{}
+        if slot.has_tools {
+            tcs = tokenizer.extract_tool_calls(&sp.content)
+            if tcs.len > 0 {
+                vis_text = tokenizer.strip_tool_call_blocks(&sp.content)
+            }
+        }
+        $ant_stop := "end_turn"
+        if *finish_reason == "length" { ant_stop = "max_tokens" }
+        if tcs.len > 0 { ant_stop = "tool_use" }
+        $blocks := "["
+        $bcnt := 0
+        if sp.reasoning.len > 0 {
+            blocks = blocks + "{\"type\":\"thinking\",\"thinking\":" + json.quote(&sp.reasoning) + "}"
+            bcnt += 1
+        }
+        if vis_text.len > 0 || (sp.reasoning.len == 0 && tcs.len == 0) {
+            if bcnt > 0 { blocks = blocks + "," }
+            blocks = blocks + "{\"type\":\"text\",\"text\":" + json.quote(&vis_text) + "}"
+            bcnt += 1
+        }
+        for ti in 0:tcs.len {
+            tc := &tcs[ti]
+            args_clean := tokenizer.sanitize_json_obj_str(&tc.arguments)
+            if bcnt > 0 { blocks = blocks + "," }
+            blocks = blocks + "{\"type\":\"tool_use\",\"id\":" + json.quote(&tc.id) +
+                     ",\"name\":" + json.quote(&tc.name) + ",\"input\":" + args_clean + "}"
+            bcnt += 1
+        }
+        blocks = blocks + "]"
+        resp_body := "{\"id\":" + json.quote(rid) + ",\"type\":\"message\",\"role\":\"assistant\",\"model\":" +
+                     json.quote(model_id) + ",\"content\":" + blocks + ",\"stop_reason\":" + json.quote(&ant_stop) +
+                     ",\"stop_sequence\":null,\"usage\":{\"input_tokens\":" + str(ptoks) +
+                     ",\"output_tokens\":" + str(ctoks) + "}}"
+        slot.reply <- ServeResponse{status: 200, body: resp_body, is_stream: false, content_type: ""}
+    } else if ss.is_ollama_gen {
+        resp_body := "{\"model\":" + json.quote(model_id) + ",\"response\":" + json.quote(&slot.out_text) +
+                     ",\"done\":true,\"done_reason\":" + json.quote(finish_reason) +
+                     ",\"prompt_eval_count\":" + str(ptoks) + ",\"eval_count\":" + str(ctoks) + "}"
+        slot.reply <- ServeResponse{status: 200, body: resp_body, is_stream: false, content_type: ""}
+    } else if ss.is_ollama_chat {
+        resp_body := "{\"model\":" + json.quote(model_id) + ",\"message\":{\"role\":\"assistant\",\"content\":" +
+                     json.quote(&slot.out_text) + "},\"done\":true,\"done_reason\":" + json.quote(finish_reason) +
+                     ",\"prompt_eval_count\":" + str(ptoks) + ",\"eval_count\":" + str(ctoks) + "}"
+        slot.reply <- ServeResponse{status: 200, body: resp_body, is_stream: false, content_type: ""}
+    } else if ss.is_responses {
+        resp_body := format_responses_sync_body(rid, ts, model_id, &slot.out_text, slot.has_tools, ptoks, ctoks)
+        slot.reply <- ServeResponse{status: 200, body: resp_body, is_stream: false, content_type: ""}
+    } else if !slot.is_chat {
+        resp_body := "{\"id\":" + json.quote(rid) + ",\"object\":\"text_completion\",\"created\":" + str(ts) +
+                     ",\"model\":" + json.quote(model_id) +
+                     ",\"choices\":[{\"index\":0,\"text\":" + json.quote(&slot.out_text) + lp_field +
+                     ",\"finish_reason\":" + json.quote(finish_reason) + "}]," + usage + "}"
+        slot.reply <- ServeResponse{status: 200, body: resp_body, is_stream: false, content_type: ""}
+    } else {
+        sp := tokenizer.split_think_text(&slot.out_text)
+        $eff_finish := (*finish_reason) + ""
+        $r_field := ""
+        if sp.reasoning.len > 0 {
+            r_field = ",\"reasoning_content\":" + json.quote(&sp.reasoning)
+        }
+        $vis_text := sp.content + ""
+        $msg_json := "\"message\":{\"role\":\"assistant\",\"content\":" + json.quote(&vis_text) + r_field + "}"
+        if slot.has_tools {
+            tc_json := tokenizer.parse_tool_calls_json(&sp.content)
+            if tc_json.len > 0 {
+                eff_finish = "tool_calls"
+                vis_stripped := tokenizer.strip_tool_call_blocks(&sp.content)
+                $c_val := "null"
+                if vis_stripped.len > 0 { c_val = json.quote(&vis_stripped) }
+                msg_json = "\"message\":{\"role\":\"assistant\",\"content\":" + c_val + r_field + ",\"tool_calls\":" + tc_json + "}"
+            }
+        }
+        resp_body := "{\"id\":" + json.quote(rid) + ",\"object\":\"chat.completion\",\"created\":" + str(ts) +
+                     ",\"model\":" + json.quote(model_id) +
+                     ",\"choices\":[{\"index\":0," + msg_json + lp_field + ",\"finish_reason\":" + json.quote(&eff_finish) + "}]," + usage + "}"
+        slot.reply <- ServeResponse{status: 200, body: resp_body, is_stream: false, content_type: ""}
+    }
+}
+
+fn record_responses_history(slot &ServeSlot, tmpl_kind int,
+                            resp_hist_ids $&[]string, resp_hist_ctx $&[]string) {
+    full_ctx := slot.resp_prefix + tokenizer.resp_gen_trigger(tmpl_kind) + slot.out_text + tokenizer.resp_turn_end(tmpl_kind)
+    if resp_hist_ids.len >= 64 {
+        for ri in 0:(resp_hist_ids.len - 1) {
+            resp_hist_ids[ri] = resp_hist_ids[ri + 1] + ""
+            resp_hist_ctx[ri] = resp_hist_ctx[ri + 1] + ""
+        }
+        resp_hist_ids[resp_hist_ids.len - 1] = slot.req_id + ""
+        resp_hist_ctx[resp_hist_ctx.len - 1] = full_ctx
+    } else {
+        resp_hist_ids.push(slot.req_id + "")
+        resp_hist_ctx.push(full_ctx)
+    }
+}
+
+fn finalize_serve_slot(model_id &string, kv $&mcore.PagedKvCache, s int, slot $&ServeSlot,
+                       finish_reason string, tmpl_kind int, active_count $&int,
+                       resp_hist_ids $&[]string, resp_hist_ctx $&[]string,
+                       total_reqs $&int, total_ptoks $&int, total_ctoks $&int) {
+    ptoks := slot.prompt.len + slot.img_tokens
+    ctoks := slot.out_ids.len
+    *total_reqs += 1
+    *total_ptoks += ptoks
+    *total_ctoks += ctoks
+    if slot.is_stream {
+        finalize_stream_slot(model_id, slot, &finish_reason, ptoks, ctoks)
+    } else {
+        finalize_sync_slot(model_id, slot, &finish_reason, ptoks, ctoks)
+    }
+    if slot.sstate.is_responses {
+        record_responses_history(slot, tmpl_kind, resp_hist_ids, resp_hist_ctx)
+    }
+    if slot.img_tokens > 0 {
+        mcore.kv_free_slot(kv, s)
+        slot.cached_tokens = []int{}
+        slot.cached_len = 0
+        slot.img_tokens = 0
+        slot.mm = SlotMultimodal{text_chunks: [][]int{}, img_embeds: [][]f32{}}
+    } else {
+        keep := slot.prompt.len
+        mcore.kv_truncate_slot(kv, s, keep)
+        $cc := []int{}
+        cc.reserve(keep)
+        for pi in 0:keep { cc.push(slot.prompt[pi]) }
+        slot.cached_tokens = ~cc
+        slot.cached_len = keep
+    }
+    slot.active = false
+    *active_count -= 1
+}
+
+fn step_serve_slot_logits(model &mcore.Model, model_id &string, kv $&mcore.PagedKvCache,
+                          s int, slot $&ServeSlot, tmpl_kind int, slogits $&[]f32, log_off int,
+                          has_pred bool, pred_tok int, serve_gcache $&gbnf.GbnfMaskCache,
+                          active_count $&int, resp_hist_ids $&[]string, resp_hist_ctx $&[]string,
+                          total_reqs $&int, total_ptoks $&int, total_ctoks $&int) {
+    vocab := model.cfg.vocab_size
+    $lp_vec := []f32{}
+    $nxt := pred_tok
+    if !has_pred {
+        if slot.bias_ids.len > 0 {
+            sampler.apply_logit_bias(slogits, log_off, vocab, &slot.bias_ids, &slot.bias_vals)
+        }
+        if slot.json_mode {
+            sampler.apply_json_logit_mask(slogits, log_off, model, slot.json_started)
+        }
+        if slot.grammar.active {
+            gbnf.apply_logit_mask_cached(slogits, log_off, &model.gbnf_vocab, &slot.grammar, &slot.gstate, serve_gcache)
+        }
+        if slot.want_lp {
+            lp_vec = sampler.compute_logprobs_vec(slogits, log_off, vocab)
+        }
+        nxt = sampler.sample_token_at(slogits, log_off, vocab, &slot.history, slot.temp_milli, slot.topk, slot.topp, slot.minp, slot.rep, slot.pres, slot.freq, $&slot.rng)
+    }
+    $finish_reason := "length"
+    $cancelled := false
+    finished := accept_generated_piece(model, model_id, slot, &lp_vec, nxt, $&finish_reason, $&cancelled)
+    if slot.grammar.active && !finished {
+        pg := tokenizer.format_piece(model, nxt)
+        slot.gstate = gbnf.advance_piece(&slot.grammar, &slot.gstate, &pg)
+    }
+    if cancelled {
+        cancel_serve_slot(kv, s, slot, active_count)
+    } else if finished {
+        finalize_serve_slot(model_id, kv, s, slot, finish_reason, tmpl_kind, active_count, resp_hist_ids, resp_hist_ctx, total_reqs, total_ptoks, total_ctoks)
+    }
+}
+
+fn fail_decode_batch(kv $&mcore.PagedKvCache, decode_slots &[]int,
+                     slots $&[]ServeSlot, active_count $&int, msg string) {
+    for ti in 0:decode_slots.len {
+        bs := decode_slots[ti]
+        slot := $&slots[bs]
+        cancel_serve_slot(kv, bs, slot, active_count)
+        if slot.is_stream {
+            try_send_stream(slot.stream, "data: [DONE]\n\n")
+            try_send_stream(slot.stream, "")
+        } else {
+            slot.reply <- ServeResponse{status: 500, body: json_error_body(msg + ""), is_stream: false, content_type: ""}
+        }
+    }
+}
+
+fn try_serve_decode_batch(model &mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+                          decode_slots &[]int, decode_inputs &[]mcore.DecodeInput,
+                          predictions $&[]mcore.DecodePrediction,
+                          sc $&mcore.InferScratch, copy_logits bool,
+                          slots $&[]ServeSlot, active_count $&int) bool {
+    _ := engine.forward_decode_batch(model, kv, row_cache, decode_inputs, decode_slots.len, predictions, sc, copy_logits) >>> (err) {
+        fail_decode_batch(kv, decode_slots, slots, active_count, err.msg())
+        << false
+    }
+    << true
+}
+
+fn assign_slot_from_queue(slot $&ServeSlot, item &QueuedServeItem, best_lcp int) {
+    plen := item.prompt_ids.len
+    $tcc := [][]int{}
+    for ci in 0:item.text_chunks.len {
+        $c := []int{}
+        src_c := &item.text_chunks[ci]
+        for cj in 0:src_c.len { c.push(src_c[cj]) }
+        tcc.push(~c)
+    }
+    $ilc := [][]f32{}
+    for ii in 0:item.img_embed_list.len {
+        $v := []f32{}
+        src_v := &item.img_embed_list[ii]
+        for ij in 0:src_v.len { v.push(src_v[ij]) }
+        ilc.push(~v)
+    }
+    $hist := []int{}
+    $pcopy := []int{}
+    for i in 0:plen {
+        tok := item.prompt_ids[i]
+        hist.push(tok)
+        pcopy.push(tok)
+    }
+    $stops_copy := []string{}
+    $max_stop_len := 0
+    for k in 0:item.parsed.stops.len {
+        st := item.parsed.stops[k] + ""
+        if st.len > max_stop_len { max_stop_len = st.len }
+        stops_copy.push(st)
+    }
+    $stop_pad := 0
+    if max_stop_len > 1 { stop_pad = max_stop_len - 1 }
+    $b_ids := []int{}
+    $b_vals := []f32{}
+    for bi in 0:item.parsed.bias_ids.len {
+        b_ids.push(item.parsed.bias_ids[bi])
+        b_vals.push(item.parsed.bias_vals[bi])
+    }
+
+    slot.mm = SlotMultimodal{text_chunks: ~tcc, img_embeds: ~ilc}
+    slot.img_tokens = item.img_tokens
+    slot.active = true
+    slot.prompt = ~pcopy
+    slot.pos = best_lcp
+    slot.gen = 0
+    slot.max_gen = item.parsed.max_tokens
+    slot.cur_tok = 0
+    slot.shared_len = best_lcp
+    slot.prefilled = false
+    slot.temp_milli = item.parsed.temp_milli
+    slot.topk = item.parsed.top_k
+    slot.topp = item.parsed.top_p_milli
+    slot.minp = item.parsed.min_p_milli
+    slot.rep = item.parsed.repeat_penalty_milli
+    slot.pres = item.parsed.presence_penalty_milli
+    slot.freq = item.parsed.frequency_penalty_milli
+    slot.rng = item.parsed.seed
+    slot.ignore_eos = item.parsed.ignore_eos
+    slot.is_stream = item.parsed.stream
+    slot.is_chat = item.is_chat
+    slot.include_usage = item.parsed.include_usage
+    slot.req_id = item.req_id + ""
+    slot.created = item.created
+    slot.want_lp = item.parsed.want_logprobs
+    slot.top_lp = item.parsed.top_logprobs
+    slot.lp_recs = []sampler.TokenLogprobRecord{}
+    slot.json_mode = item.parsed.json_mode
+    slot.json_depth = 0
+    slot.json_started = false
+    slot.json_in_str = false
+    slot.json_esc = false
+    slot.grammar = gbnf.copy_grammar(&item.parsed.grammar)
+    slot.gstate = gbnf.init_state(&slot.grammar)
+    slot.has_tools = item.parsed.has_tools
+    slot.sstate = new_serve_stream_state(item.is_anthropic, item.is_responses, item.is_ollama_gen, item.is_ollama_chat)
+    slot.resp_prefix = item.resp_prefix + ""
+    slot.stops = ~stops_copy
+    slot.bias_ids = ~b_ids
+    slot.bias_vals = ~b_vals
+    slot.history = ~hist
+    slot.out_ids = []int{}
+    slot.out_text = ""
+    slot.emitted_len = 0
+    slot.stop_pad = stop_pad
+    slot.reply = item.reply
+    slot.stream = item.stream_ch
+    slot.cancel = item.cancel_ch
+}
+
+fn find_idle_embed_slot(slots $&[]ServeSlot, active_limit int) int {
+    for s in 0:active_limit {
+        if !slots[s].active && slots[s].cached_len == 0 { << s }
+    }
+    for s in 0:active_limit {
+        if !slots[s].active { << s }
+    }
+    << -1
+}
+
+fn handle_control_or_enqueue(req &ServeRequest, model &mcore.Model, model_id &string,
+                             kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+                             active_limit int, tmpl_kind int,
+                             top_p_milli int, min_p_milli int, repeat_penalty_milli int,
+                             presence_penalty_milli int, frequency_penalty_milli int,
+                             seed int, ignore_eos bool, img_pol &vision.ImageLoadPolicy,
+                             slots $&[]ServeSlot, pending $&[]QueuedServeItem, pending_head int,
+                             resp_hist_ids &[]string, resp_hist_ctx &[]string,
+                             cnt $&SchedCounters) {
+    if req.method == "GET" && req.path == "/health" {
+        queued_cnt := pending.len - pending_head
+        hbody := "{\"status\":\"ok\",\"active_slots\":" + str(cnt.active_count) +
+                 ",\"max_slots\":" + str(active_limit) +
+                 ",\"queued_requests\":" + str(queued_cnt) +
+                 ",\"prefix_cache_hits\":" + str(cnt.prefix_cache_hits) +
+                 ",\"prefix_cache_tokens\":" + str(cnt.prefix_cache_tokens) +
+                 ",\"kv_free_blocks\":" + str(kv.free_top) +
+                 ",\"kv_total_blocks\":" + str(kv.num_blocks) + "}"
+        req.reply <- ServeResponse{status: 200, body: hbody, is_stream: false, content_type: ""}
+    } else if req.method == "GET" && req.path == "/metrics" {
+        mbody := "# TYPE xu_llm_requests_total counter\n" +
+                 "xu_llm_requests_total " + str(cnt.total_reqs) + "\n" +
+                 "# TYPE xu_llm_prompt_tokens_total counter\n" +
+                 "xu_llm_prompt_tokens_total " + str(cnt.total_ptoks) + "\n" +
+                 "# TYPE xu_llm_completion_tokens_total counter\n" +
+                 "xu_llm_completion_tokens_total " + str(cnt.total_ctoks) + "\n" +
+                 "# TYPE xu_llm_active_slots gauge\n" +
+                 "xu_llm_active_slots " + str(cnt.active_count) + "\n" +
+                 "# TYPE xu_llm_prefix_cache_hits_total counter\n" +
+                 "xu_llm_prefix_cache_hits_total " + str(cnt.prefix_cache_hits) + "\n" +
+                 "# TYPE xu_llm_kv_free_blocks gauge\n" +
+                 "xu_llm_kv_free_blocks " + str(kv.free_top) + "\n" +
+                 "# TYPE xu_llm_kv_total_blocks gauge\n" +
+                 "xu_llm_kv_total_blocks " + str(kv.num_blocks) + "\n"
+        req.reply <- ServeResponse{status: 200, body: mbody, is_stream: false, content_type: "text/plain; version=0.0.4; charset=utf-8"}
+    } else if req.method == "GET" && req.path == "/v1/models" {
+        m_json := "{\"object\":\"list\",\"data\":[{\"id\":" + json.quote(model_id) + ",\"object\":\"model\"}]}"
+        req.reply <- ServeResponse{status: 200, body: m_json, is_stream: false, content_type: ""}
+    } else if req.method == "GET" && req.path == "/api/tags" {
+        t_json := "{\"models\":[{\"name\":" + json.quote(model_id) + ",\"model\":" + json.quote(model_id) + ",\"details\":{\"format\":\"gguf\"}}]}"
+        req.reply <- ServeResponse{status: 200, body: t_json, is_stream: false, content_type: ""}
+    } else if req.method == "POST" && req.path == "/v1/embeddings" {
+        parsed := parse_serve_request(&req.path, &req.body, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, seed, ignore_eos, mcore.TEMPLATE_RAW, resp_hist_ids, resp_hist_ctx) >>> (err) {
+            req.reply <- ServeResponse{status: 400, body: json_error_body(err.msg()), is_stream: false, content_type: ""}
+            <<
+        }
+        $epids := [][]int{}
+        for ei in 0:parsed.embed_texts.len {
+            epids.push(tokenizer.encode_prompt(model, &parsed.embed_texts[ei]))
+        }
+        eslot := find_idle_embed_slot(slots, active_limit)
+        if eslot >= 0 {
+            mcore.kv_free_slot(kv, eslot)
+            slots[eslot].cached_len = 0
+            cnt.total_reqs += 1
+            req.reply <- serve_embed_response(model, model_id, kv, sc, eslot, &epids)
+        } else {
+            pending.push(QueuedServeItem{
+                is_embed: true, is_chat: false, is_anthropic: false, is_responses: false,
+                is_ollama_gen: false, is_ollama_chat: false, resp_prefix: "",
+                req_id: "", created: 0,
+                prompt_ids: []int{}, text_chunks: [][]int{}, img_embed_list: [][]f32{}, img_tokens: 0, embed_pids: ~epids,
+                parsed: ~parsed, reply: req.reply, stream_ch: req.stream_ch, cancel_ch: req.cancel_ch
+            })
+        }
+    } else if req.method == "POST" && (req.path == "/v1/completions" || req.path == "/v1/chat/completions" || req.path == "/v1/messages" || req.path == "/v1/responses" || req.path == "/api/generate" || req.path == "/api/chat") {
+        is_chat := req.path == "/v1/chat/completions"
+        is_ant := req.path == "/v1/messages"
+        is_resp := req.path == "/v1/responses"
+        is_ogen := req.path == "/api/generate"
+        is_ochat := req.path == "/api/chat"
+        $req_tmpl := mcore.TEMPLATE_RAW
+        if is_chat || is_ant || is_resp || is_ochat { req_tmpl = tmpl_kind }
+        parsed := parse_serve_request(&req.path, &req.body, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, seed, ignore_eos, req_tmpl, resp_hist_ids, resp_hist_ctx) >>> (err) {
+            req.reply <- ServeResponse{status: 400, body: json_error_body(err.msg()), is_stream: false, content_type: ""}
+            <<
+        }
+        $req_img_list := [][]f32{}
+        $req_img_toks := 0
+        if parsed.images.len > 0 {
+            if !model.vision.active {
+                req.reply <- ServeResponse{status: 400, body: json_error_body("vision requests require --mmproj"), is_stream: false, content_type: ""}
+                <<
+            }
+            req_img_list = vision.encode_spec_list_with_policy(&model.vision, &parsed.images, img_pol) >>> (err) {
+                req.reply <- ServeResponse{status: 400, body: json_error_body(err.msg()), is_stream: false, content_type: ""}
+                <<
+            }
+            for ii in 0:req_img_list.len {
+                req_img_toks += req_img_list[ii].len / model.cfg.dim
+            }
+        }
+        cnt.req_seq += 1
+        created_ts := time.now_time().unix()
+        $prefix := "cmpl-"
+        if is_chat { prefix = "chatcmpl-" }
+        else if is_ant { prefix = "msg_" }
+        else if is_resp { prefix = "resp_" }
+        rid := prefix + str(created_ts) + "-" + str(cnt.req_seq)
+        $tchunks := [][]int{}
+        $pids := []int{}
+        if req_img_toks > 0 {
+            str_parts := tokenizer.split_on_image_marker(&parsed.prompt_text)
+            for pi in 0:str_parts.len {
+                if str_parts[pi].len == 0 {
+                    tchunks.push([]int{})
+                } else {
+                    cids := tokenizer.encode_prompt(model, &str_parts[pi])
+                    for ti in 0:cids.len { pids.push(cids[ti]) }
+                    tchunks.push(~cids)
+                }
+            }
+        } else {
+            pids = tokenizer.encode_prompt(model, &parsed.prompt_text)
+        }
+        rpref := parsed.resp_prefix + ""
+        pending.push(QueuedServeItem{
+            is_embed: false, is_chat: is_chat, is_anthropic: is_ant, is_responses: is_resp,
+            is_ollama_gen: is_ogen, is_ollama_chat: is_ochat, resp_prefix: rpref,
+            req_id: rid, created: created_ts,
+            prompt_ids: ~pids, text_chunks: ~tchunks, img_embed_list: ~req_img_list, img_tokens: req_img_toks, embed_pids: [][]int{},
+            parsed: ~parsed, reply: req.reply, stream_ch: req.stream_ch, cancel_ch: req.cancel_ch
+        })
+    } else {
+        req.reply <- ServeResponse{status: 404, body: json_error_body("not found"), is_stream: false, content_type: ""}
+    }
+}
+
+fn admit_pending_slots(model &mcore.Model, model_id &string, kv $&mcore.PagedKvCache,
+                       sc $&mcore.InferScratch, active_limit int,
+                       slots $&[]ServeSlot, pending $&[]QueuedServeItem, pending_head $&int,
+                       cnt $&SchedCounters) {
+    while *pending_head < pending.len && cnt.active_count < active_limit {
+        ph := *pending_head
+        item := &pending[ph]
+        if item.is_embed {
+            eslot := find_idle_embed_slot(slots, active_limit)
+            mcore.kv_free_slot(kv, eslot)
+            slots[eslot].cached_len = 0
+            cnt.total_reqs += 1
+            item.reply <- serve_embed_response(model, model_id, kv, sc, eslot, &item.embed_pids)
+            *pending_head += 1
+            ->
+        }
+        $best_slot := -1
+        $best_lcp := -1
+        plen := item.prompt_ids.len
+        max_keep := plen - 1
+        for s in 0:active_limit {
+            if slots[s].active { -> }
+            clen := slots[s].cached_len
+            $limit := clen
+            if max_keep < limit { limit = max_keep }
+            $lcp := 0
+            if item.img_tokens == 0 {
+                while lcp < limit && slots[s].cached_tokens[lcp] == item.prompt_ids[lcp] {
+                    lcp += 1
+                }
+            }
+            if lcp > best_lcp || (lcp == 0 && best_lcp == 0 && best_slot >= 0 && slots[best_slot].cached_len > 0 && clen == 0) {
+                best_lcp = lcp
+                best_slot = s
+            }
+        }
+        if best_slot < 0 { <- }
+        if best_lcp > 0 {
+            mcore.kv_truncate_slot(kv, best_slot, best_lcp)
+            cnt.prefix_cache_hits += 1
+            cnt.prefix_cache_tokens += best_lcp
+        } else {
+            mcore.kv_free_slot(kv, best_slot)
+            slots[best_slot].cached_len = 0
+        }
+        assign_slot_from_queue($&slots[best_slot], item, best_lcp)
+        cnt.active_count += 1
+        *pending_head += 1
+    }
+}
+
+fn prefill_ready_slots(model &mcore.Model, model_id &string, kv $&mcore.PagedKvCache,
+                       row_cache $&[]mcore.ForwardRow, sc $&mcore.InferScratch,
+                       active_limit int, tmpl_kind int, slots $&[]ServeSlot,
+                       serve_gcache $&gbnf.GbnfMaskCache,
+                       resp_hist_ids $&[]string, resp_hist_ctx $&[]string,
+                       cnt $&SchedCounters) {
+    for s in 0:active_limit {
+        slot := $&slots[s]
+        if !slot.active || slot.prefilled { -> }
+        plen := slot.prompt.len
+        shared := slot.shared_len
+        n_img := slot.img_tokens
+        if n_img > 0 {
+            _ := engine.prefill_multimodal_segments(model, kv, row_cache, sc, s, &slot.mm.text_chunks, &slot.mm.img_embeds, true, true, true) >>> (err) {
+                cancel_serve_slot(kv, s, slot, $&cnt.active_count)
+                slot.img_tokens = 0
+                slot.mm = SlotMultimodal{text_chunks: [][]int{}, img_embeds: [][]f32{}}
+                slot.reply <- ServeResponse{status: 500, body: json_error_body(err.msg()), is_stream: false, content_type: ""}
+                ->
+            }
+        } else {
+            $suffix := []int{}
+            for k in shared:plen { suffix.push(slot.prompt[k]) }
+            if suffix.len > 0 {
+                _ := engine.forward_prefill_batch(model, kv, row_cache, sc, s, &suffix, shared, true, true, true) >>> (err) {
+                    cancel_serve_slot(kv, s, slot, $&cnt.active_count)
+                    slot.img_tokens = 0
+                    slot.mm = SlotMultimodal{text_chunks: [][]int{}, img_embeds: [][]f32{}}
+                    slot.reply <- ServeResponse{status: 500, body: json_error_body(err.msg()), is_stream: false, content_type: ""}
+                    ->
+                }
+            }
+        }
+        slot.prefilled = true
+        slot.pos = n_img + plen
+        if slot.is_stream {
+            $sct := ""
+            if slot.sstate.is_ollama_gen || slot.sstate.is_ollama_chat {
+                sct = "application/x-ndjson"
+            }
+            slot.reply <- ServeResponse{status: 200, body: "", is_stream: true, content_type: sct}
+        }
+        if slot.max_gen <= 0 {
+            finalize_serve_slot(model_id, kv, s, slot, "length", tmpl_kind, $&cnt.active_count, resp_hist_ids, resp_hist_ctx, $&cnt.total_reqs, $&cnt.total_ptoks, $&cnt.total_ctoks)
+        } else {
+            step_serve_slot_logits(model, model_id, kv, s, slot, tmpl_kind, $&sc.logits, 0, false, 0, serve_gcache, $&cnt.active_count, resp_hist_ids, resp_hist_ctx, $&cnt.total_reqs, $&cnt.total_ptoks, $&cnt.total_ctoks)
+        }
+    }
+}
+
+fn step_decode_slots(model &mcore.Model, model_id &string, kv $&mcore.PagedKvCache,
+                     row_cache $&[]mcore.ForwardRow, sc $&mcore.InferScratch,
+                     active_limit int, tmpl_kind int, vocab int,
+                     slots $&[]ServeSlot, predictions $&[]mcore.DecodePrediction,
+                     serve_gcache $&gbnf.GbnfMaskCache,
+                     resp_hist_ids $&[]string, resp_hist_ctx $&[]string,
+                     cnt $&SchedCounters) {
+    $decode_slots := []int{}
+    $decode_inputs := []mcore.DecodeInput{}
+    for s in 0:active_limit {
+        slot := $&slots[s]
+        if !slot.was_prefilled || !slot.active { -> }
+        if slot.pos >= model.cfg.max_seq_len {
+            finalize_serve_slot(model_id, kv, s, slot, "length", tmpl_kind, $&cnt.active_count, resp_hist_ids, resp_hist_ctx, $&cnt.total_reqs, $&cnt.total_ptoks, $&cnt.total_ctoks)
+        } else {
+            decode_slots.push(s)
+            decode_inputs.push(mcore.DecodeInput{slot: s, token: slot.cur_tok, pos: slot.pos})
+        }
+    }
+    gpu_batch := model.metal.active && model.metal.n_gpu_layers == model.cfg.n_layers && model.metal.has_lm_head
+    $all_greedy := true
+    for ti in 0:decode_slots.len {
+        gs := decode_slots[ti]
+        gslot := &slots[gs]
+        if gslot.temp_milli > 0 || gslot.rep != 1000 || gslot.pres != 0 || gslot.freq != 0 || gslot.bias_ids.len > 0 || gslot.json_mode || gslot.grammar.active || gslot.want_lp {
+            all_greedy = false
+            <-
+        }
+    }
+    gpu_greedy_batch := gpu_batch && all_greedy && decode_slots.len <= model.metal.kv_slots() && decode_slots.len <= 64
+    if decode_slots.len > 1 && (((xu_target_arch() == mcore.ARCH_ARM64 && model.layers_p4) || gpu_batch) && sc.logits.len >= decode_slots.len * vocab || gpu_greedy_batch) {
+        batch_ok := try_serve_decode_batch(model, kv, row_cache, &decode_slots, &decode_inputs, predictions, sc, !gpu_greedy_batch, slots, $&cnt.active_count)
+        if batch_ok {
+            for ti in 0:decode_slots.len {
+                s := decode_slots[ti]
+                slot := $&slots[s]
+                slot.pos += 1
+                $pred_tok := 0
+                if gpu_greedy_batch { pred_tok = predictions[s].token }
+                step_serve_slot_logits(model, model_id, kv, s, slot, tmpl_kind, $&sc.logits, ti * vocab, gpu_greedy_batch, pred_tok, serve_gcache, $&cnt.active_count, resp_hist_ids, resp_hist_ctx, $&cnt.total_reqs, $&cnt.total_ptoks, $&cnt.total_ctoks)
+            }
+        }
+    } else {
+        for ti in 0:decode_slots.len {
+            s := decode_slots[ti]
+            slot := $&slots[s]
+            pos := slot.pos
+            _ := engine.forward_token(model, kv, sc, s, slot.cur_tok, pos, true, true) >>> (err) {
+                cancel_serve_slot(kv, s, slot, $&cnt.active_count)
+                if slot.is_stream {
+                    try_send_stream(slot.stream, "data: [DONE]\n\n")
+                    try_send_stream(slot.stream, "")
+                } else {
+                    slot.reply <- ServeResponse{status: 500, body: json_error_body(err.msg()), is_stream: false, content_type: ""}
+                }
+                ->
+            }
+            slot.pos = pos + 1
+            step_serve_slot_logits(model, model_id, kv, s, slot, tmpl_kind, $&sc.logits, 0, false, 0, serve_gcache, $&cnt.active_count, resp_hist_ids, resp_hist_ctx, $&cnt.total_reqs, $&cnt.total_ptoks, $&cnt.total_ctoks)
+        }
+    }
+}
+
+pub fn run_serve_scheduler(req_ch chan ServeRequest, model &mcore.Model, model_id &string,
+                           kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow, sc $&mcore.InferScratch,
+                           top_p_milli int, min_p_milli int, repeat_penalty_milli int,
+                           presence_penalty_milli int, frequency_penalty_milli int,
+                           seed int, ignore_eos bool, img_pol &vision.ImageLoadPolicy) {
+    active_limit := kv.max_slots
+    tmpl_kind := model.chat_template_kind
+    vocab := model.cfg.vocab_size
+    dummy_reply := chan ServeResponse{cap: 1}
+    dummy_stream := chan string{cap: 1}
+    dummy_cancel := chan int{cap: 1}
+
+    $slots := []ServeSlot{}
+    $predictions := []mcore.DecodePrediction{}
+    for _ in 0:active_limit {
+        slots.push(new_serve_slot(seed, dummy_reply, dummy_stream, dummy_cancel))
+        predictions.push(mcore.DecodePrediction{token: 0, logit_bits: 0})
+    }
+    $serve_gcache := gbnf.new_mask_cache(512)
+    $pending := []QueuedServeItem{}
+    $pending_head := 0
+    $cnt := SchedCounters{
+        active_count: 0, prefix_cache_hits: 0, prefix_cache_tokens: 0,
+        total_reqs: 0, total_ptoks: 0, total_ctoks: 0, req_seq: 0
+    }
+    $resp_hist_ids := []string{}
+    $resp_hist_ctx := []string{}
+
+    for {
+        time.sleep(0)
+        for {
+            $has_req := false
+            $req := ServeRequest{method: "", path: "", body: "", reply: dummy_reply, stream_ch: dummy_stream, cancel_ch: dummy_cancel}
+            if cnt.active_count == 0 && pending_head >= pending.len {
+                req = <-req_ch
+                has_req = true
+            } else {
+                select {
+                    r := <-req_ch {
+                        req = r
+                        has_req = true
+                    }
+                    else {
+                        has_req = false
+                    }
+                }
+            }
+            if !has_req { <- }
+            handle_control_or_enqueue(&req, model, model_id, kv, sc, active_limit, tmpl_kind,
+                                      top_p_milli, min_p_milli, repeat_penalty_milli,
+                                      presence_penalty_milli, frequency_penalty_milli,
+                                      seed, ignore_eos, img_pol, $&slots, $&pending, pending_head,
+                                      &resp_hist_ids, &resp_hist_ctx, $&cnt)
+        }
+        admit_pending_slots(model, model_id, kv, sc, active_limit, $&slots, $&pending, $&pending_head, $&cnt)
+        if pending_head > 0 && pending_head == pending.len {
+            pending = []QueuedServeItem{}
+            pending_head = 0
+        }
+        for s in 0:active_limit {
+            slot := $&slots[s]
+            slot.was_prefilled = slot.active && slot.prefilled
+            if slot.active && slot.is_stream && check_cancelled(slot.cancel) {
+                cancel_serve_slot(kv, s, slot, $&cnt.active_count)
+                slot.was_prefilled = false
+            }
+        }
+        prefill_ready_slots(model, model_id, kv, row_cache, sc, active_limit, tmpl_kind, $&slots, $&serve_gcache, $&resp_hist_ids, $&resp_hist_ctx, $&cnt)
+        step_decode_slots(model, model_id, kv, row_cache, sc, active_limit, tmpl_kind, vocab, $&slots, $&predictions, $&serve_gcache, $&resp_hist_ids, $&resp_hist_ctx, $&cnt)
+    }
+}

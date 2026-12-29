@@ -1,0 +1,166 @@
+@common
+
+#errors
+#os
+
+pub const GGML_TYPE_F32 = 0
+pub const GGML_TYPE_F16 = 1
+pub const GGML_TYPE_Q4_0 = 2
+pub const GGML_TYPE_Q4_1 = 3
+pub const GGML_TYPE_Q5_0 = 6
+pub const GGML_TYPE_Q5_1 = 7
+pub const GGML_TYPE_Q8_0 = 8
+pub const GGML_TYPE_Q2_K = 10
+pub const GGML_TYPE_Q3_K = 11
+pub const GGML_TYPE_Q4_K = 12
+pub const GGML_TYPE_Q5_K = 13
+pub const GGML_TYPE_Q6_K = 14
+pub const GGML_TYPE_IQ3_S = 21
+pub const GGML_TYPE_BF16 = 30
+pub const GGML_TYPE_F8_E4M3 = 43
+
+pub const COMPACT_DENSE = 0
+pub const COMPACT_Q4_1 = 3
+pub const COMPACT_Q5_0 = 6
+pub const COMPACT_Q5_1 = 7
+pub const COMPACT_Q8_0 = 8
+pub const COMPACT_Q2_K = 10
+pub const COMPACT_Q3_K = 11
+pub const COMPACT_Q4_K = 12
+pub const COMPACT_Q5_K = 13
+pub const COMPACT_Q6_K = 14
+pub const COMPACT_IQ3_S = 21
+
+pub fn read_exact(f &os.File, n int) string {
+    if n <= 0 { << "" }
+    $out := f.read(n) >>>
+    if out.len <= 0 { >> errors.new("unexpected eof while reading file") }
+    if out.len == n { << out }
+    while out.len < n {
+        chunk := f.read(n - out.len) >>>
+        if chunk.len <= 0 { >> errors.new("unexpected eof while reading file") }
+        out.push_str(chunk)
+    }
+    << out
+}
+
+pub fn ensure_hdr(f &os.File, hdr $&string, end int) int {
+    while hdr.len < end {
+        $want := end - hdr.len
+        if want < 1048576 { want = 1048576 }
+        chunk := f.read(want) >>>
+        if chunk.len <= 0 { >> errors.new("truncated gguf header") }
+        hdr.push_str(chunk)
+    }
+    << 0
+}
+
+pub fn read_gguf_str(f &os.File, hdr $&string, pos $&int) string {
+    p := *pos
+    _ := ensure_hdr(f, hdr, p + 8) >>>
+    slen := read_u64_le(hdr, p)
+    if slen < 0 { >> errors.new("invalid gguf string length") }
+    _ := ensure_hdr(f, hdr, p + 8 + slen) >>>
+    *pos = p + 8 + slen
+    << (*hdr)[p + 8:p + 8 + slen]
+}
+
+pub fn read_gguf_int(f &os.File, hdr $&string, vtype int, pos $&int) int {
+    p := *pos
+    if vtype == 0 {
+        _ := ensure_hdr(f, hdr, p + 1) >>>
+        *pos = p + 1
+        << (*hdr)[p] & 255
+    } else if vtype == 1 {
+        _ := ensure_hdr(f, hdr, p + 1) >>>
+        *pos = p + 1
+        $v := (*hdr)[p] & 255
+        if v >= 128 { v -= 256 }
+        << v
+    } else if vtype == 2 {
+        _ := ensure_hdr(f, hdr, p + 2) >>>
+        *pos = p + 2
+        << read_u16_le(hdr, p)
+    } else if vtype == 3 {
+        _ := ensure_hdr(f, hdr, p + 2) >>>
+        *pos = p + 2
+        $v := read_u16_le(hdr, p)
+        if v >= 32768 { v -= 65536 }
+        << v
+    } else if vtype == 4 {
+        _ := ensure_hdr(f, hdr, p + 4) >>>
+        *pos = p + 4
+        << read_u32_le(hdr, p)
+    } else if vtype == 5 {
+        _ := ensure_hdr(f, hdr, p + 4) >>>
+        *pos = p + 4
+        $v := read_u32_le(hdr, p)
+        if v >= 0x80000000 { v -= 0x100000000 }
+        << v
+    } else if vtype == 10 || vtype == 11 {
+        _ := ensure_hdr(f, hdr, p + 8) >>>
+        *pos = p + 8
+        << read_u64_le(hdr, p)
+    }
+    >> errors.new("unexpected gguf integer metadata type")
+}
+
+pub fn read_gguf_int_array(f &os.File, hdr $&string, vtype int, pos $&int) []int {
+    if vtype != 9 { >> errors.new("expected gguf array metadata") }
+    _ := ensure_hdr(f, hdr, *pos + 12) >>>
+    etype := read_u32_le(hdr, *pos)
+    cnt := read_u64_le(hdr, *pos + 4)
+    *pos = *pos + 12
+    $out := []int{}
+    if cnt > 0 { out.reserve(cnt) }
+    for _ in 0:cnt {
+        out.push(read_gguf_int(f, hdr, etype, pos) >>>)
+    }
+    << out
+}
+
+pub fn read_gguf_bool_array(f &os.File, hdr $&string, vtype int, pos $&int) []bool {
+    if vtype != 9 { >> errors.new("expected gguf bool array metadata") }
+    _ := ensure_hdr(f, hdr, *pos + 12) >>>
+    etype := read_u32_le(hdr, *pos)
+    cnt := read_u64_le(hdr, *pos + 4)
+    *pos = *pos + 12
+    if etype != 7 { >> errors.new("expected bool element type in gguf array") }
+    $out := []bool{}
+    if cnt > 0 { out.reserve(cnt) }
+    for _ in 0:cnt {
+        _ := ensure_hdr(f, hdr, *pos + 1) >>>
+        out.push(((*hdr)[*pos] & 255) != 0)
+        *pos = *pos + 1
+    }
+    << out
+}
+
+pub fn skip_gguf_val(f &os.File, hdr $&string, vtype int, pos $&int) int {
+    if vtype == 0 || vtype == 1 || vtype == 7 {
+        _ := ensure_hdr(f, hdr, *pos + 1) >>>
+        *pos = *pos + 1
+    } else if vtype == 2 || vtype == 3 {
+        _ := ensure_hdr(f, hdr, *pos + 2) >>>
+        *pos = *pos + 2
+    } else if vtype == 4 || vtype == 5 || vtype == 6 {
+        _ := ensure_hdr(f, hdr, *pos + 4) >>>
+        *pos = *pos + 4
+    } else if vtype == 10 || vtype == 11 || vtype == 12 {
+        _ := ensure_hdr(f, hdr, *pos + 8) >>>
+        *pos = *pos + 8
+    } else if vtype == 8 {
+        _ := read_gguf_str(f, hdr, pos) >>>
+    } else if vtype == 9 {
+        _ := ensure_hdr(f, hdr, *pos + 12) >>>
+        etype := read_u32_le(hdr, *pos)
+        cnt := read_u64_le(hdr, *pos + 4)
+        *pos = *pos + 12
+        for _ in 0:cnt {
+            _ := skip_gguf_val(f, hdr, etype, pos) >>>
+        }
+    } else {
+        >> errors.new("unsupported gguf metadata value type: " + str(vtype))
+    }
+    << 0
+}

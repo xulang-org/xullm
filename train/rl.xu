@@ -1,0 +1,438 @@
+@train
+
+#common
+#encoding/json
+#engine
+#errors
+#math
+#mcore
+#os
+#sampler
+#strconv
+#tensor
+#tokenizer
+
+struct GrpoItem {
+    c CachedSample
+    ref_logp f64
+    adv f32
+}
+
+struct RlvrTask {
+    prompt_ids []int
+    expected_text string
+    expected_ids []int
+}
+
+struct RlvrRollout {
+    c CachedSample
+    old_logp f64
+    ref_logp f64
+    adv f32
+}
+
+fn load_grpo_items(m &mcore.Model, kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+                   ds_path &string) []GrpoItem {
+    raw := os.read((*ds_path) + "") >>>
+    lines := common.split_lines_trim(&raw)
+    $items := []GrpoItem{}
+    for li in 0:lines.len {
+        doc := json.parse(&lines[li])
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            >> errors.new("invalid GRPO JSONL line " + str(li + 1))
+        }
+        root := doc.root()
+        $has_pids := doc.has(root, "prompt_ids")
+        $p_ids := []int{}
+        $p_str := ""
+        if has_pids {
+            p_ids = json_int_array_or(&doc, root, "prompt_ids")
+        } else {
+            p_str = common.doc_str_node_or(&doc, common.doc_get_or(&doc, root, "prompt", -1), "")
+        }
+        comps := common.doc_get_or(&doc, root, "completions", -1)
+        if comps < 0 || !doc.is_list(comps) || doc.count(comps) == 0 {
+            >> errors.new("GRPO line requires non-empty completions list")
+        }
+        cnt := doc.count(comps)
+        $group_cs := []CachedSample{}
+        $group_ref := []f64{}
+        $group_rew := []f32{}
+        for ci in 0:cnt {
+            cn := doc.at(comps, ci) >>>
+            if !doc.is_dict(cn) { >> errors.new("GRPO completion must be object") }
+            rew := f32(common.doc_f64_or(&doc, cn, "reward", 0.0))
+            group_rew.push(rew)
+            $full_ids := []int{}
+            $ms := 1
+            if doc.has(cn, "ids") {
+                c_ids := json_int_array_or(&doc, cn, "ids")
+                if has_pids {
+                    full_ids = concat_id_lists(&p_ids, &c_ids)
+                    ms = p_ids.len
+                } else {
+                    pr_toks := tokenizer.encode_prompt(m, &p_str)
+                    full_ids = concat_id_lists(&pr_toks, &c_ids)
+                    ms = pr_toks.len
+                }
+                if ms < 1 { ms = 1 }
+            } else {
+                txt := common.doc_str_node_or(&doc, common.doc_get_or(&doc, cn, "text", -1), "")
+                if has_pids {
+                    ctoks := tokenizer.encode_prompt(m, &txt)
+                    full_ids = concat_id_lists(&p_ids, &ctoks)
+                    ms = p_ids.len
+                    if ms < 1 { ms = 1 }
+                } else {
+                    sf := encode_sft_prompt_completion(m, &p_str, &txt)
+                    full_ids = ~sf.ids
+                    ms = sf.mask_start
+                }
+            }
+            cs := cache_sample_logits(m, kv, sc, &full_ids, ms) >>>
+            tc := count_unmasked_tokens(&cs)
+            ref_lp := sample_sum_logp_cached(&cs, m.cfg.vocab_size) / f64(tc)
+            group_cs.push(~cs)
+            group_ref.push(ref_lp)
+        }
+        $advs := common.alloc_zeros(cnt)
+        tensor.grpo_advantages_f32($&advs, &group_rew, cnt, f32(1e-6))
+        for ci in 0:cnt {
+            items.push(GrpoItem{c: ~group_cs[ci], ref_logp: group_ref[ci], adv: advs[ci]})
+        }
+    }
+    if items.len == 0 { >> errors.new("empty GRPO dataset: " + (*ds_path)) }
+    << items
+}
+
+fn rlvr_ascii_lower(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        ch := (*s)[i] & 255
+        if ch >= 65 && ch <= 90 { out.push_str(string_from_byte(ch + 32)) }
+        else { out.push_str(string_from_byte(ch)) }
+    }
+    << out
+}
+
+fn rlvr_extract_last_number(s &string) string {
+    $end := -1
+    $i := s.len - 1
+    while i >= 0 {
+        ch := (*s)[i] & 255
+        if ch >= 48 && ch <= 57 {
+            end = i + 1
+            <-
+        }
+        i -= 1
+    }
+    if end < 0 { << "" }
+    $start := end - 1
+    while start > 0 {
+        prev := (*s)[start - 1] & 255
+        if (prev >= 48 && prev <= 57) || prev == 46 {
+            start -= 1
+        } else if prev == 45 && (start - 1 == 0 || !(((*s)[start - 2] & 255) >= 48 && ((*s)[start - 2] & 255) <= 57)) {
+            start -= 1
+            <-
+        } else {
+            <-
+        }
+    }
+    << (*s)[start:end]
+}
+
+fn rlvr_find_sub_ids(hay &[]int, needle &[]int) bool {
+    if needle.len == 0 { << true }
+    if hay.len < needle.len { << false }
+    limit := hay.len - needle.len + 1
+    for i in 0:limit {
+        $ok := true
+        for j in 0:needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false
+                <-
+            }
+        }
+        if ok { << true }
+    }
+    << false
+}
+
+fn rlvr_verify_reward(verifier &string, comp_text &string, expected_text &string,
+                      comp_ids &[]int, expected_ids &[]int) f32 {
+    if expected_ids.len > 0 {
+        if *verifier == "exact" {
+            if comp_ids.len == expected_ids.len && rlvr_find_sub_ids(comp_ids, expected_ids) { << f32(1.0) }
+            << f32(0.0)
+        }
+        if rlvr_find_sub_ids(comp_ids, expected_ids) { << f32(1.0) }
+        << f32(0.0)
+    }
+    if *verifier == "json" {
+        trimmed := common.trim_ws(comp_text)
+        doc := json.parse(&trimmed)
+        if !doc.ok() { << f32(0.0) }
+        root := doc.root()
+        if !doc.is_dict(root) && !doc.is_list(root) { << f32(0.0) }
+        exp_t := common.trim_ws(expected_text)
+        if exp_t.len > 0 && doc.is_dict(root) {
+            if !doc.has(root, exp_t + "") { << f32(0.0) }
+        }
+        << f32(1.0)
+    }
+    if *verifier == "math" {
+        got_num := rlvr_extract_last_number(comp_text)
+        exp_num := rlvr_extract_last_number(expected_text)
+        if got_num.len > 0 && exp_num.len > 0 && got_num == exp_num { << f32(1.0) }
+        << f32(0.0)
+    }
+    if *verifier == "exact" {
+        if rlvr_ascii_lower(&common.trim_ws(comp_text)) == rlvr_ascii_lower(&common.trim_ws(expected_text)) {
+            << f32(1.0)
+        }
+        << f32(0.0)
+    }
+    exp_l := rlvr_ascii_lower(&common.trim_ws(expected_text))
+    if exp_l.len == 0 { << f32(0.0) }
+    comp_l := rlvr_ascii_lower(comp_text)
+    if common.find_substr(&comp_l, &exp_l) >= 0 { << f32(1.0) }
+    << f32(0.0)
+}
+
+fn load_rlvr_tasks(m &mcore.Model, ds_path &string) []RlvrTask {
+    raw := os.read((*ds_path) + "") >>>
+    lines := common.split_lines_trim(&raw)
+    $tasks := []RlvrTask{}
+    for li in 0:lines.len {
+        doc := json.parse(&lines[li])
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            >> errors.new("invalid RLVR JSONL line " + str(li + 1))
+        }
+        root := doc.root()
+        $pids := []int{}
+        if doc.has(root, "prompt_ids") {
+            pids = json_int_array_or(&doc, root, "prompt_ids")
+        } else {
+            $ps := common.doc_str_node_or(&doc, common.doc_get_or(&doc, root, "prompt", -1), "")
+            if ps.len == 0 { ps = common.doc_str_node_or(&doc, common.doc_get_or(&doc, root, "question", -1), "") }
+            pids = tokenizer.encode_prompt(m, &ps)
+        }
+        if pids.len == 0 { >> errors.new("RLVR task missing prompt at line " + str(li + 1)) }
+        $eids := []int{}
+        if doc.has(root, "expected_ids") {
+            eids = json_int_array_or(&doc, root, "expected_ids")
+        }
+        $et := common.doc_str_node_or(&doc, common.doc_get_or(&doc, root, "expected", -1), "")
+        if et.len == 0 { et = common.doc_str_node_or(&doc, common.doc_get_or(&doc, root, "answer", -1), "") }
+        tasks.push(RlvrTask{prompt_ids: ~pids, expected_text: et, expected_ids: ~eids})
+    }
+    if tasks.len == 0 { >> errors.new("empty RLVR dataset: " + (*ds_path)) }
+    << tasks
+}
+
+fn rlvr_sample_token(base_logits &[]f32, h_row &[]f32,
+                     a_mat &[]f32, b_mat &[]f32,
+                     lrow $&[]f32, probs $&[]f32,
+                     vocab int, dim int, rank int, scale f64,
+                     temp_milli int, rng $&int,
+                     ref_lp_out $&f64, pol_lp_out $&f64) int {
+    for v in 0:vocab { lrow[v] = base_logits[v] }
+    tensor.lora_add_f32(lrow, h_row, a_mat, b_mat, vocab, dim, rank, f32(scale))
+    $tok := 0
+    if temp_milli <= 0 {
+        tok = sampler.argmax(lrow, vocab)
+    } else {
+        $mx := f64(lrow[0])
+        for v in 1:vocab {
+            lv := f64(lrow[v])
+            if lv > mx { mx = lv }
+        }
+        t_scale := f64(temp_milli) / 1000.0
+        $sum_p := 0.0
+        for v in 0:vocab {
+            p := math.exp((f64(lrow[v]) - mx) / t_scale)
+            probs[v] = f32(p)
+            sum_p += p
+        }
+        if sum_p > 0.0 {
+            inv := 1.0 / sum_p
+            for v in 0:vocab { probs[v] = f32(f64(probs[v]) * inv) }
+            u := engine.spec_lcg_u01(rng)
+            $cdf := 0.0
+            for v in 0:vocab {
+                cdf += f64(probs[v])
+                if cdf >= u {
+                    tok = v
+                    <-
+                }
+            }
+        }
+    }
+    *ref_lp_out = engine.seq_sum_logp(base_logits, vocab, tok)
+    *pol_lp_out = engine.seq_sum_logp(lrow, vocab, tok)
+    << tok
+}
+
+fn rlvr_rollout_task(m &mcore.Model, kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+                     task &RlvrTask, gen_tokens int,
+                     a_mat &[]f32, b_mat &[]f32, rank int, scale f64,
+                     temp_milli int, rng $&int, verifier &string,
+                     reward_out $&f32, old_lp_out $&f64, ref_lp_out $&f64) CachedSample {
+    dim := m.cfg.dim
+    vocab := m.cfg.vocab_size
+    $tokens := engine.spec_copy_ints(&task.prompt_ids)
+    $h_cache := []f32{}
+    $b_cache := []f32{}
+    $h_row := common.alloc_zeros(dim)
+    $lrow := common.alloc_zeros(vocab)
+    $probs := common.alloc_zeros(vocab)
+    $comp_ids := []int{}
+    $comp_text := ""
+    $sum_old_lp := 0.0
+    $sum_ref_lp := 0.0
+
+    max_pos := m.cfg.max_seq_len
+    $pos := 0
+    for pi in 0:task.prompt_ids.len {
+        if pos >= max_pos { <- }
+        _ := forward_hidden_and_logits(m, kv, sc, task.prompt_ids[pi], pos) >>>
+        for i in 0:dim { h_cache.push(sc.xb[i]) }
+        for v in 0:vocab { b_cache.push(sc.logits[v]) }
+        pos += 1
+    }
+
+    if task.prompt_ids.len <= max_pos && gen_tokens > 0 {
+        for gi in 0:gen_tokens {
+            if gi > 0 {
+                if mcore.is_eos_token(m, tokens[tokens.len - 1]) || pos >= max_pos { <- }
+                _ := forward_hidden_and_logits(m, kv, sc, tokens[tokens.len - 1], pos) >>>
+                for i in 0:dim { h_cache.push(sc.xb[i]) }
+                for v in 0:vocab { b_cache.push(sc.logits[v]) }
+                pos += 1
+            }
+            for i in 0:dim { h_row[i] = sc.xb[i] }
+            $step_ref := 0.0
+            $step_pol := 0.0
+            cur_tok := rlvr_sample_token(&sc.logits, &h_row, a_mat, b_mat, $&lrow, $&probs, vocab, dim, rank, scale, temp_milli, rng, $&step_ref, $&step_pol)
+            tokens.push(cur_tok)
+            comp_ids.push(cur_tok)
+            comp_text = comp_text + tokenizer.format_piece(m, cur_tok)
+            sum_old_lp += step_pol
+            sum_ref_lp += step_ref
+        }
+    }
+    mcore.kv_free_slot(kv, 0)
+
+    $cnt_gen := comp_ids.len
+    if cnt_gen < 1 { cnt_gen = 1 }
+    *old_lp_out = sum_old_lp / f64(cnt_gen)
+    *ref_lp_out = sum_ref_lp / f64(cnt_gen)
+    *reward_out = rlvr_verify_reward(verifier, &comp_text, &task.expected_text, &comp_ids, &task.expected_ids)
+    n_pairs := tokens.len - 1
+    $ms := task.prompt_ids.len
+    if ms < 1 { ms = 1 }
+    << CachedSample{n_pairs: n_pairs, mask_start: ms, tokens: ~tokens, h_cache: ~h_cache, b_cache: ~b_cache}
+}
+
+pub fn run_train_rlvr(m &mcore.Model, kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+                      ds_path &string, out_path &string, verifier &string,
+                      group_size int, gen_tokens int, temp_milli int,
+                      clip_eps f64, kl_beta f64, rank int, alpha f64,
+                      steps int, lr f64, max_grad_norm f64, seed int) int {
+    if rank <= 0 || steps <= 0 || group_size <= 0 || gen_tokens <= 0 {
+        >> errors.new("invalid train-rlvr hyperparameters")
+    }
+    tasks := load_rlvr_tasks(m, ds_path) >>>
+    dim := m.cfg.dim
+    vocab := m.cfg.vocab_size
+    $ctx := new_lora_train_ctx(vocab, dim, rank, alpha)
+    $g_out := [f32(0)]
+    $rng := seed
+
+    for step in 1:(steps + 1) {
+        lora_zero_grads($&ctx)
+        $tot_loss := 0.0
+        $tot_rew := 0.0
+        $rollouts := []RlvrRollout{}
+
+        for ti in 0:tasks.len {
+            t := &tasks[ti]
+            $grp_cs := []CachedSample{}
+            $grp_old := []f64{}
+            $grp_ref := []f64{}
+            $grp_rew := []f32{}
+            for _ in 0:group_size {
+                $rw := f32(0)
+                $olp := 0.0
+                $rlp := 0.0
+                cs := rlvr_rollout_task(m, kv, sc, t, gen_tokens, &ctx.a_mat, &ctx.b_mat, rank, ctx.scale, temp_milli, $&rng, verifier, $&rw, $&olp, $&rlp) >>>
+                tot_rew += f64(rw)
+                grp_cs.push(~cs)
+                grp_old.push(olp)
+                grp_ref.push(rlp)
+                grp_rew.push(rw)
+            }
+            $advs := common.alloc_zeros(group_size)
+            tensor.grpo_advantages_f32($&advs, &grp_rew, group_size, f32(1e-6))
+            for g in 0:group_size {
+                rollouts.push(RlvrRollout{c: ~grp_cs[g], old_logp: grp_old[g], ref_logp: grp_ref[g], adv: advs[g]})
+            }
+        }
+
+        total_r := rollouts.len
+        for ri in 0:total_r {
+            ro := &rollouts[ri]
+            tc := count_unmasked_tokens(&ro.c)
+            new_lp := eval_policy_logp(&ro.c, $&ctx) / f64(tc)
+            loss := tensor.ppo_clip_grad_f32(f32(new_lp), f32(ro.old_logp), f32(ro.ref_logp), ro.adv, f32(clip_eps), f32(kl_beta), $&g_out)
+            tot_loss += f64(loss)
+            accumulate_policy_side_grad(&ro.c, $&ctx, f64(g_out[0]) / f64(tc))
+        }
+        lora_step_adamw($&ctx, f32(1.0 / f64(total_r)), max_grad_norm, lr, step)
+        println("step:" + str(step) + " rlvr_loss:" + strconv.append_float("", tot_loss / f64(total_r), 102, 6) +
+                " avg_reward:" + strconv.append_float("", tot_rew / f64(total_r), 102, 6) +
+                " rollouts:" + str(total_r))
+    }
+    empty_ckpt := ""
+    << lora_save_outputs(&ctx, kv, out_path, &empty_ckpt, steps) >>>
+}
+
+pub fn run_train_grpo(m &mcore.Model, kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+                      ds_path &string, out_path &string,
+                      clip_eps f64, kl_beta f64,
+                      rank int, alpha f64, steps int, lr f64, max_grad_norm f64) int {
+    if rank <= 0 || steps <= 0 { >> errors.new("invalid train-grpo rank or steps") }
+    items := load_grpo_items(m, kv, sc, ds_path) >>>
+    dim := m.cfg.dim
+    vocab := m.cfg.vocab_size
+    $ctx := new_lora_train_ctx(vocab, dim, rank, alpha)
+    $g_out := [f32(0)]
+
+    $old_logps := []f64{}
+    for i in 0:items.len {
+        tc := count_unmasked_tokens(&items[i].c)
+        old_logps.push(eval_policy_logp(&items[i].c, $&ctx) / f64(tc))
+    }
+
+    inv_items := f32(1.0 / f64(items.len))
+    for step in 1:(steps + 1) {
+        lora_zero_grads($&ctx)
+        $tot_loss := 0.0
+        $tot_adv_lp := 0.0
+        for i in 0:items.len {
+            it := &items[i]
+            tc := count_unmasked_tokens(&it.c)
+            new_lp := eval_policy_logp(&it.c, $&ctx) / f64(tc)
+            loss := tensor.ppo_clip_grad_f32(f32(new_lp), f32(old_logps[i]), f32(it.ref_logp), it.adv, f32(clip_eps), f32(kl_beta), $&g_out)
+            tot_loss += f64(loss)
+            tot_adv_lp += f64(it.adv) * new_lp
+            accumulate_policy_side_grad(&it.c, $&ctx, f64(g_out[0]) / f64(tc))
+        }
+        lora_step_adamw($&ctx, inv_items, max_grad_norm, lr, step)
+        println("step:" + str(step) + " grpo_loss:" + strconv.append_float("", tot_loss / f64(items.len), 102, 6) +
+                " avg_adv_logp:" + strconv.append_float("", tot_adv_lp / f64(items.len), 102, 6))
+    }
+    empty_ckpt := ""
+    << lora_save_outputs(&ctx, kv, out_path, &empty_ckpt, steps) >>>
+}

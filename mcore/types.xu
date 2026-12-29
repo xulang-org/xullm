@@ -1,0 +1,571 @@
+@mcore
+
+#common
+#errors
+#ffi
+#gbnf
+#gpu_metal
+#mt
+#os/mmap as mmap
+#sync/pool as sync_pool
+#tensor
+#vision
+
+pub const XULLM_VERSION = "0.2.0"
+pub const RMS_CAP = 2048
+pub const KV_BLOCK_SIZE = 16
+pub const MAX_BATCH_SLOTS = 4
+pub const PREFILL_CHUNK = 32
+pub const DEFAULT_CTX_LIMIT = 512
+pub const ARCH_ARM64 = 0
+pub const ARCH_X64 = 1
+
+pub const TEMPLATE_RAW = 0
+pub const TEMPLATE_CHATML = 1
+pub const TEMPLATE_LLAMA3 = 2
+pub const TEMPLATE_GEMMA = 3
+pub const TEMPLATE_MISTRAL = 4
+pub const TEMPLATE_GEMMA4 = 5
+
+pub const OUT_QUIET = 0
+pub const OUT_TOKEN_LOG = 1
+pub const OUT_STREAM_TEXT = 2
+
+pub struct SampleParams {
+    pub temp_milli int
+    pub top_k int
+    pub top_p_milli int
+    pub min_p_milli int
+    pub repeat_penalty_milli int
+    pub presence_penalty_milli int
+    pub frequency_penalty_milli int
+    pub seed int
+    pub ignore_eos bool
+}
+
+pub fn default_sample_params() SampleParams {
+    << SampleParams{
+        temp_milli: 0,
+        top_k: 40,
+        top_p_milli: 1000,
+        min_p_milli: 0,
+        repeat_penalty_milli: 1000,
+        presence_penalty_milli: 0,
+        frequency_penalty_milli: 0,
+        seed: 20261124,
+        ignore_eos: false
+    }
+}
+
+pub struct ModelConfig {
+    pub dim int
+    pub hidden_dim int
+    pub n_layers int
+    pub n_heads int
+    pub n_kv_heads int
+    pub head_dim int
+    pub kv_dim int
+    pub vocab_size int
+    pub max_seq_len int
+    pub rope_theta f64
+    pub rope_freq_scale f64
+    pub rope_dim int
+    pub rope_interleaved bool
+    pub rope_scaling_type string
+    pub rope_yarn_orig_ctx int
+    pub rope_yarn_beta_fast f64
+    pub rope_yarn_beta_slow f64
+    pub rope_yarn_attn_factor f64
+    pub sliding_window int
+    pub attn_logit_softcap f64
+    pub logit_softcap f64
+    pub use_geglu bool
+    pub expert_count int
+    pub expert_used_count int
+    pub expert_hidden_dim int
+    pub shared_expert_count int
+    pub shared_expert_hidden_dim int
+    pub expert_gating_func int
+    pub expert_weights_norm bool
+    pub expert_weights_scale f64
+    pub kv_lora_rank int
+    pub q_lora_rank int
+    pub qk_nope_head_dim int
+    pub qk_rope_head_dim int
+    pub v_head_dim int
+    pub q_dim int
+    pub embed_scale f32
+    pub rms_eps f64
+    pub bos_token_id int
+    pub eos_token_id int
+    pub is_gpt2_tok bool
+    pub tok_model string
+    pub arch string
+    pub chat_template string
+    pub ssm_conv_kernel int
+    pub ssm_inner_size int
+    pub ssm_state_size int
+    pub ssm_time_step_rank int
+    pub is_gemma4 bool
+    pub n_kv_layers int
+    pub n_embd_per_layer int
+    pub attn_scale f32
+    pub has_v_norm bool
+    pub rope_dim_swa int
+    pub rope_theta_swa f64
+    pub layer_is_swa []bool
+    pub layer_head_dim []int
+    pub layer_n_kv_heads []int
+    pub layer_hidden_dim []int
+    pub layer_kv_source []int
+    pub layer_k_eq_v []bool
+}
+
+pub fn default_model_config() ModelConfig {
+    << ModelConfig{
+        dim: 0, hidden_dim: 0, n_layers: 0, n_heads: 0, n_kv_heads: 0,
+        head_dim: 0, kv_dim: 0, vocab_size: 0, max_seq_len: 0,
+        rope_theta: 10000.0, rope_freq_scale: 1.0, rope_dim: 0, rope_interleaved: false,
+        rope_scaling_type: "", rope_yarn_orig_ctx: 0, rope_yarn_beta_fast: 32.0,
+        rope_yarn_beta_slow: 1.0, rope_yarn_attn_factor: 0.0,
+        sliding_window: 0, attn_logit_softcap: 0.0, logit_softcap: 0.0,
+        use_geglu: false, expert_count: 0, expert_used_count: 0, expert_hidden_dim: 0,
+        shared_expert_count: 0, shared_expert_hidden_dim: 0, expert_gating_func: 0,
+        expert_weights_norm: false, expert_weights_scale: 1.0,
+        kv_lora_rank: 0, q_lora_rank: 0, qk_nope_head_dim: 0, qk_rope_head_dim: 0,
+        v_head_dim: 0, q_dim: 0, embed_scale: f32(1.0),
+        rms_eps: 0.00001, bos_token_id: -1, eos_token_id: 2, is_gpt2_tok: false,
+        tok_model: "", arch: "", chat_template: "",
+        ssm_conv_kernel: 0, ssm_inner_size: 0, ssm_state_size: 0, ssm_time_step_rank: 0,
+        is_gemma4: false, n_kv_layers: 0, n_embd_per_layer: 0, attn_scale: f32(0), has_v_norm: false,
+        rope_dim_swa: 0, rope_theta_swa: 10000.0,
+        layer_is_swa: []bool{}, layer_head_dim: []int{}, layer_n_kv_heads: []int{},
+        layer_hidden_dim: []int{}, layer_kv_source: []int{}, layer_k_eq_v: []bool{}
+    }
+}
+
+pub fn minimal_dummy_kv_cfg() ModelConfig {
+    $cfg := default_model_config()
+    cfg.dim = 1
+    cfg.hidden_dim = 1
+    cfg.n_layers = 1
+    cfg.n_heads = 1
+    cfg.n_kv_heads = 1
+    cfg.head_dim = 1
+    cfg.kv_dim = 1
+    cfg.vocab_size = 1
+    cfg.max_seq_len = KV_BLOCK_SIZE
+    cfg.q_dim = 1
+    cfg.n_kv_layers = 1
+    << cfg
+}
+
+pub fn ffn_max_hidden(cfg &ModelConfig) int {
+    $h := cfg.hidden_dim
+    if cfg.expert_hidden_dim > h { h = cfg.expert_hidden_dim }
+    if cfg.shared_expert_hidden_dim > h { h = cfg.shared_expert_hidden_dim }
+    if cfg.kv_lora_rank > 0 {
+        kvb_rows := cfg.n_heads * (cfg.qk_nope_head_dim + cfg.v_head_dim)
+        if kvb_rows > h { h = kvb_rows }
+        if cfg.q_lora_rank > h { h = cfg.q_lora_rank }
+    }
+    if cfg.ssm_inner_size > h { h = cfg.ssm_inner_size }
+    if h < 1 { h = 1 }
+    << h
+}
+
+pub fn max_q_buf_dim(cfg &ModelConfig) int {
+    $d := cfg.dim
+    if cfg.q_dim > d { d = cfg.q_dim }
+    if cfg.kv_lora_rank > 0 {
+        kvb_rows := cfg.n_heads * (cfg.qk_nope_head_dim + cfg.v_head_dim)
+        if kvb_rows > d { d = kvb_rows }
+    }
+    << d
+}
+
+pub fn max_kv_buf_dim(cfg &ModelConfig) int {
+    $d := cfg.kv_dim
+    if cfg.kv_lora_rank > 0 {
+        kva := cfg.kv_lora_rank + cfg.qk_rope_head_dim
+        if kva > d { d = kva }
+        vd := cfg.n_heads * cfg.v_head_dim
+        if vd > d { d = vd }
+    }
+    << d
+}
+
+pub struct LoraPair {
+    pub rank int
+    pub scale f32
+    pub a []f32
+    pub b []f32
+}
+
+pub struct LoraState {
+    pub active bool
+    pub q []LoraPair
+    pub k []LoraPair
+    pub v []LoraPair
+    pub o []LoraPair
+    pub w1 []LoraPair
+    pub w2 []LoraPair
+    pub w3 []LoraPair
+    pub lm_head LoraPair
+}
+
+pub fn empty_lora_pair() LoraPair {
+    << LoraPair{rank: 0, scale: f32(0), a: []f32{}, b: []f32{}}
+}
+
+pub fn empty_lora_state(n_layers int) LoraState {
+    $q := []LoraPair{}
+    $k := []LoraPair{}
+    $v := []LoraPair{}
+    $o := []LoraPair{}
+    $w1 := []LoraPair{}
+    $w2 := []LoraPair{}
+    $w3 := []LoraPair{}
+    for _ in 0:n_layers {
+        q.push(empty_lora_pair())
+        k.push(empty_lora_pair())
+        v.push(empty_lora_pair())
+        o.push(empty_lora_pair())
+        w1.push(empty_lora_pair())
+        w2.push(empty_lora_pair())
+        w3.push(empty_lora_pair())
+    }
+    << LoraState{
+        active: false, q: ~q, k: ~k, v: ~v, o: ~o, w1: ~w1, w2: ~w2, w3: ~w3,
+        lm_head: empty_lora_pair()
+    }
+}
+
+pub struct GgufMap {
+    pub ptr c_ptr
+    pub len int
+}
+
+// Nonnegative matrix offsets index the f32 arena. Negative offsets encode
+// -1 minus the index of a matrix in the compact arena.
+pub struct CompactWeights {
+    pub data string
+    pub mappings []mmap.Mapping
+    pub raw_map_idx []int
+    pub raw_byte_lens []int
+    pub total_bytes int
+    pub views []tensor.TensorView
+    pub kinds []int
+    pub raw_starts []int
+    pub raw_rows []int
+    pub raw_cols []int
+}
+
+pub fn empty_compact_weights() CompactWeights {
+    << CompactWeights{
+        data: "", mappings: []mmap.Mapping{},
+        raw_map_idx: []int{}, raw_byte_lens: []int{}, total_bytes: 0,
+        views: []tensor.TensorView{},
+        kinds: []int{}, raw_starts: []int{}, raw_rows: []int{}, raw_cols: []int{}
+    }
+}
+
+pub unsafe fn compact_base_ptr(cw &CompactWeights, idx int) c_ptr {
+    mi := cw.raw_map_idx[idx]
+    if mi >= 0 {
+        << cw.mappings[mi].raw_ptr()
+    }
+    << ffi.str_ptr(&cw.data)
+}
+
+pub fn compact_slice_str(cw &CompactWeights, idx int, off int, n int) string {
+    if n <= 0 { << "" }
+    mi := cw.raw_map_idx[idx]
+    if mi >= 0 {
+        << cw.mappings[mi].string_at(off, n) >>>
+    }
+    if off < 0 || off > cw.data.len || n > cw.data.len - off {
+        >> errors.new("compact weight slice out of bounds")
+    }
+    << cw.data[off:off + n]
+}
+
+pub fn open_mmap_into(path string, dst $&[]mmap.Mapping) bool {
+    $mp := mmap.open(path) >>> (_) { << false }
+    if mp.len() > 4 * 1024 * 1024 * 1024 {
+        _ := mp.advise_random() >>> (_) {
+            dst.push(mp)
+            << true
+        }
+    } else {
+        _ := mp.advise_sequential() >>> (_) {
+            dst.push(mp)
+            << true
+        }
+    }
+    dst.push(mp)
+    << true
+}
+
+pub struct Model {
+    pub cfg ModelConfig
+    pub is_q4 bool
+    pub is_q8 bool
+    pub embed_q4 bool
+    pub lm_head_q4 bool
+    pub lm_head_q8 bool
+    pub layers_p4 bool
+    pub embed_p4 bool
+    pub lm_head_p4 bool
+    pub has_qkv_bias bool
+    pub has_qk_norm bool
+    pub has_post_norms bool
+    pub is_moe bool
+    pub is_mla bool
+    pub is_mamba bool
+    pub use_q8k_act bool
+    pub n_threads int
+    pub pool sync_pool.ThreadPool
+    pub mt mt.MtScratch
+    pub metal gpu_metal.MetalEngine
+    pub lora LoraState
+    pub vision vision.VisionEncoder
+    pub gbnf_vocab gbnf.VocabIndex
+    pub chat_template_kind int
+    pub eos_ids []int
+    pub weights []f32
+    pub compact_weights CompactWeights
+    pub q4_qs []u8
+    pub q4_scales []f32
+    pub q8_qs []i8
+    pub q8_scales []f32
+    pub q4_p4k4_qs []u8
+    pub q4_p4k4_scales []u16
+    pub q8_p4k4_qs []i8
+    pub q8_p4k4_scales []u16
+    pub embed_off int
+    pub lm_head_off int
+    pub wq_off []int
+    pub wk_off []int
+    pub wv_off []int
+    pub wo_off []int
+    pub w1_off []int
+    pub w2_off []int
+    pub w3_off []int
+    pub mamba_layer []bool
+    pub ssm_in_off []int
+    pub ssm_in_qmode []int
+    pub ssm_conv1d_w [][]f32
+    pub ssm_conv1d_b [][]f32
+    pub ssm_x_off []int
+    pub ssm_x_qmode []int
+    pub ssm_dt_off []int
+    pub ssm_dt_qmode []int
+    pub ssm_dt_b [][]f32
+    pub ssm_a [][]f32
+    pub ssm_d [][]f32
+    pub ssm_out_off []int
+    pub ssm_out_qmode []int
+    pub mla_has_qlora []bool
+    pub mla_qa_off []int
+    pub mla_qa_norm [][]f32
+    pub mla_qb_off []int
+    pub mla_kva_off []int
+    pub mla_kva_norm [][]f32
+    pub mla_kvb_off []int
+    pub moe_layer []bool
+    pub moe_gate_inp_off []int
+    pub moe_exp_probs_bias [][]f32
+    pub moe_w1_off [][]int
+    pub moe_w2_off [][]int
+    pub moe_w3_off [][]int
+    pub moe_has_shared []bool
+    pub moe_sh_w1_off []int
+    pub moe_sh_w2_off []int
+    pub moe_sh_w3_off []int
+    pub moe_has_sh_gate []bool
+    pub moe_sh_gate_inp_off []int
+    pub bq [][]f32
+    pub bk [][]f32
+    pub bv [][]f32
+    pub q_norms [][]f32
+    pub k_norms [][]f32
+    pub post_attn_norms [][]f32
+    pub post_ffn_norms [][]f32
+    pub attn_norms [][]f32
+    pub ffn_norms [][]f32
+    pub final_norm []f32
+    pub zeros []f32
+    pub rope_cos []f32
+    pub rope_sin []f32
+    pub rope_cos_swa []f32
+    pub rope_sin_swa []f32
+    pub rope_freqs_full []f32
+    pub ple_tok_embd_off int
+    pub ple_model_proj_off int
+    pub ple_proj_norm []f32
+    pub ple_inp_gate_off []int
+    pub ple_proj_off []int
+    pub ple_post_norm [][]f32
+    pub layer_output_scale []f32
+    pub vocab []string
+    pub vocab_map map[string]int
+    pub bpe_merges map[string]int
+    pub source_path string
+}
+
+pub fn empty_model(cfg ModelConfig) Model {
+    dim := cfg.dim
+    n_layers := cfg.n_layers
+    << Model{
+        cfg: cfg, is_q4: false, is_q8: false, embed_q4: false, lm_head_q4: false, lm_head_q8: false,
+        layers_p4: false, embed_p4: false, lm_head_p4: false, has_qkv_bias: false, has_qk_norm: false,
+        has_post_norms: false, is_moe: false, is_mla: false, is_mamba: false, use_q8k_act: false,
+        n_threads: 1, pool: sync_pool.empty_thread_pool(), mt: mt.empty_scratch(), metal: gpu_metal.empty(),
+        lora: empty_lora_state(n_layers), vision: vision.empty_encoder(), gbnf_vocab: gbnf.empty_vocab_index(),
+        chat_template_kind: TEMPLATE_RAW, eos_ids: []int{},
+        weights: []f32{}, compact_weights: empty_compact_weights(),
+        q4_qs: []u8{}, q4_scales: []f32{}, q8_qs: []i8{}, q8_scales: []f32{},
+        q4_p4k4_qs: []u8{}, q4_p4k4_scales: []u16{}, q8_p4k4_qs: []i8{}, q8_p4k4_scales: []u16{},
+        embed_off: 0, lm_head_off: 0,
+        wq_off: []int{}, wk_off: []int{}, wv_off: []int{}, wo_off: []int{},
+        w1_off: []int{}, w2_off: []int{}, w3_off: []int{},
+        mamba_layer: []bool{}, ssm_in_off: []int{}, ssm_in_qmode: []int{},
+        ssm_conv1d_w: [][]f32{}, ssm_conv1d_b: [][]f32{},
+        ssm_x_off: []int{}, ssm_x_qmode: []int{}, ssm_dt_off: []int{}, ssm_dt_qmode: []int{},
+        ssm_dt_b: [][]f32{}, ssm_a: [][]f32{}, ssm_d: [][]f32{}, ssm_out_off: []int{}, ssm_out_qmode: []int{},
+        mla_has_qlora: []bool{}, mla_qa_off: []int{}, mla_qa_norm: [][]f32{}, mla_qb_off: []int{},
+        mla_kva_off: []int{}, mla_kva_norm: [][]f32{}, mla_kvb_off: []int{},
+        moe_layer: []bool{}, moe_gate_inp_off: []int{}, moe_exp_probs_bias: [][]f32{},
+        moe_w1_off: [][]int{}, moe_w2_off: [][]int{}, moe_w3_off: [][]int{},
+        moe_has_shared: []bool{}, moe_sh_w1_off: []int{}, moe_sh_w2_off: []int{},
+        moe_sh_w3_off: []int{}, moe_has_sh_gate: []bool{}, moe_sh_gate_inp_off: []int{},
+        bq: [][]f32{}, bk: [][]f32{}, bv: [][]f32{},
+        q_norms: [][]f32{}, k_norms: [][]f32{},
+        post_attn_norms: [][]f32{}, post_ffn_norms: [][]f32{},
+        attn_norms: [][]f32{}, ffn_norms: [][]f32{}, final_norm: []f32{},
+        zeros: common.alloc_zeros(dim), rope_cos: []f32{}, rope_sin: []f32{},
+        rope_cos_swa: []f32{}, rope_sin_swa: []f32{}, rope_freqs_full: []f32{},
+        ple_tok_embd_off: 0, ple_model_proj_off: 0, ple_proj_norm: []f32{},
+        ple_inp_gate_off: []int{}, ple_proj_off: []int{}, ple_post_norm: [][]f32{},
+        layer_output_scale: []f32{},
+        vocab: []string{}, vocab_map: map[string]int{}, bpe_merges: map[string]int{},
+        source_path: ""
+    }
+}
+
+pub fn close_model_pool(m $&Model) {
+    p := $&m.pool
+    p.close()
+    ms := $&m.mt
+    ms.close()
+    me := $&m.metal
+    me.close()
+    m.n_threads = 1
+}
+
+pub fn push_unique_id(ids $&[]int, tid int) {
+    if tid < 0 { << }
+    for i in 0:ids.len {
+        if ids[i] == tid { << }
+    }
+    ids.push(tid)
+}
+
+pub fn is_eos_token(m &Model, tok int) bool {
+    for i in 0:m.eos_ids.len {
+        if m.eos_ids[i] == tok { << true }
+    }
+    << false
+}
+
+pub fn model_has_kquant(m &Model) bool {
+    for i in 0:m.compact_weights.kinds.len {
+        k := m.compact_weights.kinds[i]
+        if k == common.COMPACT_Q4_K || k == common.COMPACT_Q5_K || k == common.COMPACT_Q6_K {
+            << true
+        }
+    }
+    << false
+}
+
+pub fn init_model_mt_scratch(m $&Model, batch_cap int) {
+    $max_layer_rows := m.cfg.dim
+    qd := max_q_buf_dim(&m.cfg)
+    if qd > max_layer_rows { max_layer_rows = qd }
+    kvd := max_kv_buf_dim(&m.cfg)
+    if kvd > max_layer_rows { max_layer_rows = kvd }
+    hd := ffn_max_hidden(&m.cfg)
+    if hd > max_layer_rows { max_layer_rows = hd }
+    ple_total := m.cfg.n_embd_per_layer * m.cfg.n_layers
+    if ple_total > max_layer_rows { max_layer_rows = ple_total }
+
+    $gemm_floats := 0
+    if m.n_threads > 1 {
+        gemm_floats = batch_cap * max_layer_rows
+        vocab4 := 4 * m.cfg.vocab_size
+        if vocab4 > gemm_floats { gemm_floats = vocab4 }
+        if gemm_floats > 8 * 1024 * 1024 { gemm_floats = 8 * 1024 * 1024 }
+    }
+    $q8k_rows := 0
+    $q8k_cols := 0
+    if model_has_kquant(m) {
+        q8k_rows = batch_cap
+        q8k_cols = max_layer_rows
+    }
+    $attn_heads := 0
+    $attn_stride := 0
+    if m.n_threads > 1 {
+        attn_heads = m.cfg.n_heads
+        attn_stride = m.cfg.max_seq_len
+        if attn_stride > 4096 { attn_stride = 4096 }
+    }
+    m.mt = mt.new_scratch(gemm_floats, q8k_rows, q8k_cols, attn_heads, attn_stride)
+}
+
+pub struct GgufTensorInfo {
+    pub name string
+    pub gtype int
+    pub n_elems int
+    pub offset int
+}
+
+pub struct ForwardRow {
+    pub slot int
+    pub pos int
+    pub kv_offset int
+    pub table_offset int
+    pub token int
+}
+
+pub struct DecodeInput {
+    pub slot int
+    pub token int
+    pub pos int
+}
+
+pub struct DecodePrediction {
+    pub token int
+    pub logit_bits int
+}
+
+pub struct TokenChunk {
+    pub req_id int
+    pub step int
+    pub token int
+    pub top_logit_bits int
+    pub done bool
+}
+
+pub struct InferRequest {
+    pub req_id int
+    pub prompt []int
+    pub max_gen int
+    pub out_ch chan TokenChunk
+}
+
+pub struct ClientResult {
+    pub req_id int
+    pub tokens []int
+    pub logit_bits []int
+}

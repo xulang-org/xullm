@@ -1,0 +1,60 @@
+@mcore
+
+#common
+
+pub struct InferScratch {
+    pub x []f32
+    pub xb []f32
+    pub xb2 []f32
+    pub q []f32
+    pub k []f32
+    pub v []f32
+    pub hb []f32
+    pub hb2 []f32
+    pub logits []f32
+    pub xq []i8
+    pub xs []f32
+}
+
+pub fn new_infer_scratch(cfg &ModelConfig, batch_cap int, logit_rows int, skip_cpu bool, alloc_x_only bool) InferScratch {
+    $sx := common.alloc_zeros(1)
+    $sxb := common.alloc_zeros(1)
+    $sxb2 := common.alloc_zeros(1)
+    $sq := common.alloc_zeros(1)
+    $sk := common.alloc_zeros(1)
+    $sv := common.alloc_zeros(1)
+    $shb := common.alloc_zeros(1)
+    $shb2 := common.alloc_zeros(1)
+    $sxq := common.alloc_i8_zeros(1)
+    $sxs := common.alloc_zeros(1)
+    if !skip_cpu {
+        sx = common.alloc_zeros(batch_cap * cfg.dim)
+        $sxb_w := max_kv_buf_dim(cfg)
+        q_dim := max_q_buf_dim(cfg)
+        if q_dim > sxb_w { sxb_w = q_dim }
+        if cfg.dim > sxb_w { sxb_w = cfg.dim }
+        sxb = common.alloc_zeros(batch_cap * sxb_w)
+        sxb2 = common.alloc_zeros(batch_cap * cfg.dim)
+        sq = common.alloc_zeros(batch_cap * q_dim)
+        sk = common.alloc_zeros(batch_cap * max_kv_buf_dim(cfg))
+        sv = common.alloc_zeros(batch_cap * max_kv_buf_dim(cfg))
+        mh := ffn_max_hidden(cfg)
+        shb = common.alloc_zeros(batch_cap * mh)
+        shb2 = common.alloc_zeros(batch_cap * mh)
+        $q_cap := q_dim
+        kvd := max_kv_buf_dim(cfg)
+        if kvd > q_cap { q_cap = kvd }
+        if mh > q_cap { q_cap = mh }
+        sxq = common.alloc_i8_zeros(batch_cap * q_cap)
+        sxs = common.alloc_zeros(batch_cap * ((q_cap + 31) / 32))
+    } else if alloc_x_only {
+        sx = common.alloc_zeros(batch_cap * cfg.dim)
+    }
+    $lr := logit_rows
+    if lr < 1 { lr = 1 }
+    $slog := common.alloc_zeros(lr * cfg.vocab_size)
+    << InferScratch{
+        x: ~sx, xb: ~sxb, xb2: ~sxb2, q: ~sq, k: ~sk, v: ~sv,
+        hb: ~shb, hb2: ~shb2, logits: ~slog, xq: ~sxq, xs: ~sxs
+    }
+}

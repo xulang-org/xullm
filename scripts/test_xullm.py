@@ -52,7 +52,7 @@ def build(compiler, env, source, output, flags=()):
 
 
 def mir_functions(mir):
-    functions = re.split(r"(?m)^fn _xu_main_(\w+) ", mir)
+    functions = re.split(r"(?m)^fn _xu_engine_(\w+) ", mir)
     return {
         name: body.split("\nBuild complete:", 1)[0]
         for name, body in zip(functions[1::2], functions[2::2])
@@ -5404,7 +5404,7 @@ def main():
             check_calls = fusion == "1" and platform.machine().lower() in ("arm64", "aarch64", "x86_64", "amd64")
             build_env = dict(env, XU_TENSOR_FUSION=fusion, XU_TENSOR_FAST_MATH=fast, XU_TASK_POLL="0")
             if check_calls:
-                build_env["XU_DUMP_MIR"] = "_xu_main_"
+                build_env["XU_DUMP_MIR"] = "_xu_engine_"
             mir = build(compiler, build_env, source, exe)
             if check_calls:
                 check_tensor_calls(mir, fast)

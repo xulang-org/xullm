@@ -1,0 +1,964 @@
+@loader
+
+#common
+#engine
+#ffi
+#gpu_metal
+#mcore
+
+fn resolve_metal_binding(m &mcore.Model, off int, is_q4 bool, is_q8 bool, is_p4 bool,
+                         kq_map_bufs &[]int, kq_data_buf int) gpu_metal.MatrixBinding {
+    if off < 0 {
+        cidx := -1 - off
+        if cidx < 0 || cidx >= m.compact_weights.kinds.len { << gpu_metal.empty_binding() }
+        kind := m.compact_weights.kinds[cidx]
+        $mk := gpu_metal.WK_NONE
+        if kind == common.COMPACT_Q4_K { mk = gpu_metal.WK_Q4_K }
+        else if kind == common.COMPACT_Q5_K { mk = gpu_metal.WK_Q5_K }
+        else if kind == common.COMPACT_Q6_K { mk = gpu_metal.WK_Q6_K }
+        else if kind == common.COMPACT_IQ3_S { mk = gpu_metal.WK_IQ3_S }
+        else if engine.is_compact_bf16(&m.compact_weights, cidx) { mk = gpu_metal.WK_BF16 }
+        if mk < 0 { << gpu_metal.empty_binding() }
+        mi := m.compact_weights.raw_map_idx[cidx]
+        $bidx := kq_data_buf
+        if mi >= 0 && mi < kq_map_bufs.len { bidx = kq_map_bufs[mi] }
+        if bidx < 0 { << gpu_metal.empty_binding() }
+        << gpu_metal.MatrixBinding{kind: mk, buf_idx: bidx, off: m.compact_weights.raw_starts[cidx]}
+    }
+    if is_q4 {
+        if !is_p4 { << gpu_metal.empty_binding() }
+        << gpu_metal.MatrixBinding{kind: gpu_metal.WK_Q4_0_P4K4, buf_idx: -1, off: off}
+    }
+    if is_q8 {
+        if !is_p4 { << gpu_metal.empty_binding() }
+        << gpu_metal.MatrixBinding{kind: gpu_metal.WK_Q8_0_P4K4, buf_idx: -1, off: off}
+    }
+    << gpu_metal.MatrixBinding{kind: gpu_metal.WK_F32, buf_idx: -1, off: off}
+}
+
+fn metal_kind_from_compact(cw &mcore.CompactWeights, cidx int) int {
+    if cidx < 0 || cidx >= cw.kinds.len { << gpu_metal.WK_NONE }
+    kind := cw.kinds[cidx]
+    if kind == common.COMPACT_Q4_K { << gpu_metal.WK_Q4_K }
+    if kind == common.COMPACT_Q5_K { << gpu_metal.WK_Q5_K }
+    if kind == common.COMPACT_Q6_K { << gpu_metal.WK_Q6_K }
+    if kind == common.COMPACT_IQ3_S { << gpu_metal.WK_IQ3_S }
+    if engine.is_compact_bf16(cw, cidx) { << gpu_metal.WK_BF16 }
+    << gpu_metal.WK_NONE
+}
+
+fn resolve_metal_stream_binding(m &mcore.Model, off int, is_q4 bool, is_q8 bool, is_p4 bool,
+                                buf_idx int, rel_off int) gpu_metal.MatrixBinding {
+    if off < 0 {
+        cidx := -1 - off
+        mk := metal_kind_from_compact(&m.compact_weights, cidx)
+        if mk < 0 || buf_idx < 0 || rel_off < 0 { << gpu_metal.empty_binding() }
+        << gpu_metal.MatrixBinding{kind: mk, buf_idx: buf_idx, off: rel_off}
+    }
+    if is_q4 {
+        if !is_p4 { << gpu_metal.empty_binding() }
+        << gpu_metal.MatrixBinding{kind: gpu_metal.WK_Q4_0_P4K4, buf_idx: -1, off: off}
+    }
+    if is_q8 {
+        if !is_p4 { << gpu_metal.empty_binding() }
+        << gpu_metal.MatrixBinding{kind: gpu_metal.WK_Q8_0_P4K4, buf_idx: -1, off: off}
+    }
+    << gpu_metal.MatrixBinding{kind: gpu_metal.WK_F32, buf_idx: -1, off: off}
+}
+
+fn bind_metal_w(m &mcore.Model, use_streaming bool, off int, is_q4 bool, is_q8 bool, is_p4 bool,
+                s_buf int, s_rel int, kq_map_bufs &[]int, kq_data_buf int) gpu_metal.MatrixBinding {
+    if use_streaming {
+        << resolve_metal_stream_binding(m, off, is_q4, is_q8, is_p4, s_buf, s_rel)
+    }
+    << resolve_metal_binding(m, off, is_q4, is_q8, is_p4, kq_map_bufs, kq_data_buf)
+}
+
+fn build_stream_plan_spans(cw &mcore.CompactWeights, cidxs &[]int,
+                           spans_out $&[]gpu_metal.StreamSpan, rel_out $&[]int) int {
+    $valid_cnt := 0
+    $min_start := 0
+    $max_end := 0
+    $sum_bytes := 0
+    for i in 0:cidxs.len {
+        rel_out.push(-1)
+        cidx := cidxs[i]
+        if cidx < 0 || cidx >= cw.raw_starts.len { -> }
+        if cw.raw_map_idx[cidx] != 0 { -> }
+        st := cw.raw_starts[cidx]
+        bl := cw.raw_byte_lens[cidx]
+        if bl <= 0 { -> }
+        if valid_cnt == 0 || st < min_start { min_start = st }
+        if valid_cnt == 0 || st + bl > max_end { max_end = st + bl }
+        sum_bytes += bl
+        valid_cnt += 1
+    }
+    if valid_cnt == 0 { << 0 }
+    span_bytes := max_end - min_start
+    if span_bytes <= sum_bytes + 4 * 1024 * 1024 {
+        $al_start := min_start
+        $al_end := max_end
+        if span_bytes >= 16384 && cw.mappings.len > 0 {
+            file_len := cw.mappings[0].len()
+            if file_len >= max_end {
+                al_start = (min_start / 16384) * 16384
+                al_end = ((max_end + 16383) / 16384) * 16384
+                if al_end > file_len { al_end = file_len }
+            }
+        }
+        al_bytes := al_end - al_start
+        spans_out.push(gpu_metal.StreamSpan{file_off: al_start, byte_len: al_bytes, dst_off: 0})
+        for i in 0:cidxs.len {
+            cidx := cidxs[i]
+            if cidx >= 0 && cidx < cw.raw_starts.len && cw.raw_map_idx[cidx] == 0 && cw.raw_byte_lens[cidx] > 0 {
+                rel_out[i] = cw.raw_starts[cidx] - al_start
+            }
+        }
+        << al_bytes
+    }
+    $cur_off := 0
+    for i in 0:cidxs.len {
+        cidx := cidxs[i]
+        if cidx < 0 || cidx >= cw.raw_starts.len || cw.raw_map_idx[cidx] != 0 || cw.raw_byte_lens[cidx] <= 0 { -> }
+        cur_off = ((cur_off + 63) / 64) * 64
+        bl := cw.raw_byte_lens[cidx]
+        spans_out.push(gpu_metal.StreamSpan{file_off: cw.raw_starts[cidx], byte_len: bl, dst_off: cur_off})
+        rel_out[i] = cur_off
+        cur_off += bl
+    }
+    << cur_off
+}
+
+fn compact_tensor_bytes(cw &mcore.CompactWeights, off int) int {
+    if off >= 0 { << 0 }
+    cidx := -1 - off
+    if cidx < 0 || cidx >= cw.raw_byte_lens.len { << 0 }
+    << cw.raw_byte_lens[cidx]
+}
+
+fn push_compact_span(cw &mcore.CompactWeights, off int, offs $&[]int, lens $&[]int) {
+    if off >= 0 { << }
+    cidx := -1 - off
+    if cidx < 0 || cidx >= cw.raw_starts.len || cw.raw_map_idx[cidx] != 0 || cw.raw_byte_lens[cidx] <= 0 { << }
+    offs.push(cw.raw_starts[cidx])
+    lens.push(cw.raw_byte_lens[cidx])
+}
+
+fn sort_merge_spans(in_offs &[]int, in_lens &[]int, gap_lim int, out_offs $&[]int, out_lens $&[]int) {
+    $n := in_offs.len
+    if n <= 0 { << }
+    $ord_o := []int{}
+    $ord_l := []int{}
+    for i in 0:n {
+        ord_o.push(in_offs[i])
+        ord_l.push(in_lens[i])
+    }
+    for i in 1:n {
+        ko := ord_o[i]
+        kl := ord_l[i]
+        $j := i - 1
+        while j >= 0 && ord_o[j] > ko {
+            ord_o[j + 1] = ord_o[j]
+            ord_l[j + 1] = ord_l[j]
+            j -= 1
+        }
+        ord_o[j + 1] = ko
+        ord_l[j + 1] = kl
+    }
+    $cur_s := ord_o[0]
+    $cur_e := ord_o[0] + ord_l[0]
+    for i in 1:n {
+        ns := ord_o[i]
+        ne := ns + ord_l[i]
+        if ns <= cur_e + gap_lim {
+            if ne > cur_e { cur_e = ne }
+        } else {
+            out_offs.push(cur_s)
+            out_lens.push(cur_e - cur_s)
+            cur_s = ns
+            cur_e = ne
+        }
+    }
+    out_offs.push(cur_s)
+    out_lens.push(cur_e - cur_s)
+}
+
+struct MetalStreamPlan {
+    use_streaming bool
+    want_moe_cache bool
+    n_resident int
+    eff_moe_slots int
+    eff_budget_mib int
+    max_exp_bytes int
+    layer_spans [][]gpu_metal.StreamSpan
+    layer_rel [][]int
+    layer_bytes []int
+    exp_plans []gpu_metal.StreamLayerPlan
+    exp_rel_w1 []int
+    exp_rel_w2 []int
+    exp_rel_w3 []int
+}
+
+fn validate_metal_model(m &mcore.Model, ngl int) bool {
+    if m.is_mla || m.is_mamba || m.lora.active || m.cfg.head_dim <= 0 || m.cfg.head_dim > 512 || m.cfg.n_kv_heads <= 0 || (m.cfg.n_heads % m.cfg.n_kv_heads) != 0 {
+        eprintln("gpu_metal: unsupported model config, falling back to CPU")
+        << false
+    }
+    if m.is_moe && (m.cfg.expert_count <= 0 || m.cfg.expert_used_count <= 0 || m.moe_layer.len < ngl) {
+        eprintln("gpu_metal: unsupported MoE config, falling back to CPU")
+        << false
+    }
+    if m.cfg.is_gemma4 {
+        for l in 0:ngl {
+            if m.cfg.layer_head_dim[l] <= 0 || m.cfg.layer_head_dim[l] > 512 || m.cfg.layer_n_kv_heads[l] <= 0 || (m.cfg.n_heads % m.cfg.layer_n_kv_heads[l]) != 0 {
+                eprintln("gpu_metal: unsupported gemma4 layer geometry, falling back to CPU")
+                << false
+            }
+        }
+    }
+    $dummy_maps := []int{}
+    for mi in 0:m.compact_weights.mappings.len { dummy_maps.push(mi + 1) }
+    dummy_data := 999
+    if m.cfg.n_embd_per_layer > 0 {
+        if resolve_metal_binding(m, m.ple_tok_embd_off, false, false, false, &dummy_maps, dummy_data).kind < 0 ||
+           resolve_metal_binding(m, m.ple_model_proj_off, false, false, false, &dummy_maps, dummy_data).kind < 0 {
+            eprintln("gpu_metal: unsupported gemma4 PLE global weight quantization, falling back to CPU")
+            << false
+        }
+    }
+    for l in 0:ngl {
+        has_kv_l := !m.cfg.is_gemma4 || m.cfg.n_kv_layers <= 0 || l < m.cfg.n_kv_layers
+        k_eq_v_l := m.cfg.is_gemma4 && m.cfg.layer_k_eq_v[l]
+        is_moe_l := m.is_moe && m.moe_layer[l]
+        if resolve_metal_binding(m, m.wq_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+           (has_kv_l && resolve_metal_binding(m, m.wk_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0) ||
+           (has_kv_l && !k_eq_v_l && resolve_metal_binding(m, m.wv_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0) ||
+           resolve_metal_binding(m, m.wo_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 {
+            eprintln("gpu_metal: unsupported layer attention weight quantization, falling back to CPU")
+            << false
+        }
+        if is_moe_l {
+            if resolve_metal_binding(m, m.moe_gate_inp_off[l], false, false, false, &dummy_maps, dummy_data).kind < 0 {
+                eprintln("gpu_metal: unsupported MoE gate weight quantization, falling back to CPU")
+                << false
+            }
+            for ei in 0:m.cfg.expert_count {
+                if resolve_metal_binding(m, m.moe_w1_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+                   resolve_metal_binding(m, m.moe_w2_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+                   resolve_metal_binding(m, m.moe_w3_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 {
+                    eprintln("gpu_metal: unsupported MoE expert weight quantization, falling back to CPU")
+                    << false
+                }
+            }
+            if m.moe_has_shared[l] {
+                if resolve_metal_binding(m, m.moe_sh_w1_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+                   resolve_metal_binding(m, m.moe_sh_w2_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+                   resolve_metal_binding(m, m.moe_sh_w3_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 {
+                    eprintln("gpu_metal: unsupported MoE shared expert quantization, falling back to CPU")
+                    << false
+                }
+                if m.moe_has_sh_gate[l] && resolve_metal_binding(m, m.moe_sh_gate_inp_off[l], false, false, false, &dummy_maps, dummy_data).kind < 0 {
+                    eprintln("gpu_metal: unsupported MoE shared gate quantization, falling back to CPU")
+                    << false
+                }
+            }
+        } else {
+            if resolve_metal_binding(m, m.w1_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+               resolve_metal_binding(m, m.w2_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+               resolve_metal_binding(m, m.w3_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 {
+                eprintln("gpu_metal: unsupported layer weight quantization, falling back to CPU")
+                << false
+            }
+        }
+        if m.cfg.n_embd_per_layer > 0 {
+            if resolve_metal_binding(m, m.ple_inp_gate_off[l], false, false, false, &dummy_maps, dummy_data).kind < 0 ||
+               resolve_metal_binding(m, m.ple_proj_off[l], false, false, false, &dummy_maps, dummy_data).kind < 0 {
+                eprintln("gpu_metal: unsupported gemma4 layer PLE weight quantization, falling back to CPU")
+                << false
+            }
+        }
+    }
+    << true
+}
+
+fn build_metal_spec(m &mcore.Model, ngl int, kv_slots int, batch_cap int, kv_f16 bool,
+                    can_lm_head bool, logit_rows int) gpu_metal.MetalSpec {
+    $q_dim := m.cfg.q_dim
+    if q_dim <= 0 { q_dim = m.cfg.dim }
+    $rope_dim := m.cfg.rope_dim
+    if rope_dim <= 0 { rope_dim = m.cfg.head_dim }
+    $rope_tlen := 0
+    if rope_dim >= 2 { rope_tlen = m.rope_cos.len }
+    $rope_tlen_swa := 0
+    if m.cfg.rope_dim_swa >= 2 { rope_tlen_swa = m.rope_cos_swa.len }
+    << gpu_metal.MetalSpec{
+        dim: m.cfg.dim,
+        hidden_dim: m.cfg.hidden_dim,
+        n_layers: m.cfg.n_layers,
+        n_gpu_layers: ngl,
+        n_heads: m.cfg.n_heads,
+        n_kv_heads: m.cfg.n_kv_heads,
+        head_dim: m.cfg.head_dim,
+        q_dim: q_dim,
+        kv_dim: m.cfg.kv_dim,
+        wo_cols: q_dim,
+        rope_dim: rope_dim,
+        rope_interleaved: m.cfg.rope_interleaved,
+        rope_theta: m.cfg.rope_theta,
+        rope_freq_scale: m.cfg.rope_freq_scale,
+        rope_table_len: rope_tlen,
+        rms_eps: m.cfg.rms_eps,
+        vocab_size: m.cfg.vocab_size,
+        max_seq_len: m.cfg.max_seq_len,
+        kv_slots: kv_slots,
+        batch_cap: batch_cap,
+        sliding_window: m.cfg.sliding_window,
+        attn_logit_softcap: m.cfg.attn_logit_softcap,
+        logit_softcap: m.cfg.logit_softcap,
+        embed_scale: m.cfg.embed_scale,
+        use_geglu: m.cfg.use_geglu,
+        has_qkv_bias: m.has_qkv_bias,
+        has_qk_norm: m.has_qk_norm,
+        has_post_norms: m.has_post_norms,
+        has_lm_head: can_lm_head,
+        kv_f16: kv_f16,
+        is_gemma4: m.cfg.is_gemma4,
+        n_kv_layers: m.cfg.n_kv_layers,
+        n_embd_per_layer: m.cfg.n_embd_per_layer,
+        attn_scale: m.cfg.attn_scale,
+        has_v_norm: m.cfg.has_v_norm,
+        rope_dim_swa: m.cfg.rope_dim_swa,
+        rope_table_len_swa: rope_tlen_swa,
+        rope_theta_swa: m.cfg.rope_theta_swa,
+        logit_rows: logit_rows,
+        is_moe: m.is_moe,
+        expert_count: m.cfg.expert_count,
+        expert_used_count: m.cfg.expert_used_count,
+        expert_hidden_dim: m.cfg.expert_hidden_dim,
+        shared_expert_hidden_dim: m.cfg.shared_expert_hidden_dim,
+        expert_gating_func: m.cfg.expert_gating_func,
+        expert_weights_norm: m.cfg.expert_weights_norm,
+        expert_weights_scale: m.cfg.expert_weights_scale,
+        moe_every: 1
+    }
+}
+
+fn plan_metal_streaming(m &mcore.Model, ngl int, kv_slots int, kv_f16 bool, can_lm_head bool,
+                        mem_budget_mib int, auto_budget_mib int, stream_resident_arg int,
+                        logit_rows int, moe_cache_slots_arg int, map_bytes int) MetalStreamPlan {
+    can_stream := m.source_path.len > 0 && m.compact_weights.mappings.len == 1 && m.compact_weights.data.len == 0
+    auto_stream_bytes := 7680 * 1024 * 1024
+    $exp_has_compact := false
+    if m.is_moe && can_stream {
+        for l in 0:ngl {
+            if m.moe_layer[l] {
+                for ei in 0:m.cfg.expert_count {
+                    w1o := m.moe_w1_off[l][ei]
+                    if w1o < 0 {
+                        cidx := -1 - w1o
+                        if cidx >= 0 && cidx < m.compact_weights.raw_map_idx.len && m.compact_weights.raw_map_idx[cidx] == 0 {
+                            exp_has_compact = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    want_moe_cache := m.is_moe && can_stream && exp_has_compact && (moe_cache_slots_arg > 0 || mem_budget_mib > 0 || map_bytes > auto_stream_bytes)
+    want_plan := can_stream && (want_moe_cache || stream_resident_arg >= 0 || mem_budget_mib > 0 || map_bytes > auto_stream_bytes)
+
+    $n_resident := ngl
+    $max_layer_bytes := 0
+    $layer_spans := [][]gpu_metal.StreamSpan{}
+    $layer_rel := [][]int{}
+    $layer_bytes := []int{}
+    $exp_plans := []gpu_metal.StreamLayerPlan{}
+    $exp_rel_w1 := []int{}
+    $exp_rel_w2 := []int{}
+    $exp_rel_w3 := []int{}
+    $max_exp_bytes := 0
+    $eff_moe_slots := 0
+    $use_streaming := false
+    $eff_budget_mib := mem_budget_mib
+    if eff_budget_mib <= 0 { eff_budget_mib = auto_budget_mib }
+    if eff_budget_mib <= 0 { eff_budget_mib = 6144 }
+
+    if want_plan {
+        $total_moe_exps := 0
+        for l in 0:ngl {
+            has_kv_l := !m.cfg.is_gemma4 || m.cfg.n_kv_layers <= 0 || l < m.cfg.n_kv_layers
+            k_eq_v_l := m.cfg.is_gemma4 && m.cfg.layer_k_eq_v[l]
+            is_moe_l := m.is_moe && m.moe_layer[l]
+            $cidxs := []int{}
+            // Indices: 0:wq 1:wk 2:wv 3:wo 4:w1 5:w2 6:w3 7:ple_ig 8:ple_pr 9:moe_gate 10:sh_w1 11:sh_w2 12:sh_w3 13:sh_gate
+            $offs := [m.wq_off[l], 0, 0, m.wo_off[l], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            if has_kv_l { offs[1] = m.wk_off[l] }
+            if has_kv_l && !k_eq_v_l { offs[2] = m.wv_off[l] }
+            if is_moe_l {
+                offs[9] = m.moe_gate_inp_off[l]
+                if m.moe_has_shared[l] {
+                    offs[10] = m.moe_sh_w1_off[l]
+                    offs[11] = m.moe_sh_w2_off[l]
+                    offs[12] = m.moe_sh_w3_off[l]
+                    if m.moe_has_sh_gate[l] { offs[13] = m.moe_sh_gate_inp_off[l] }
+                }
+            } else {
+                offs[4] = m.w1_off[l]
+                offs[5] = m.w2_off[l]
+                offs[6] = m.w3_off[l]
+            }
+            if m.cfg.is_gemma4 && m.cfg.n_embd_per_layer > 0 {
+                offs[7] = m.ple_inp_gate_off[l]
+                offs[8] = m.ple_proj_off[l]
+            }
+            for oi in 0:offs.len {
+                if offs[oi] < 0 { cidxs.push(-1 - offs[oi]) }
+                else { cidxs.push(-1) }
+            }
+            $sp := []gpu_metal.StreamSpan{}
+            $rl := []int{}
+            lb := build_stream_plan_spans(&m.compact_weights, &cidxs, $&sp, $&rl)
+            layer_spans.push(~sp)
+            layer_rel.push(~rl)
+            layer_bytes.push(lb)
+            if lb > max_layer_bytes { max_layer_bytes = lb }
+
+            if want_moe_cache {
+                for ei in 0:m.cfg.expert_count {
+                    $ecidxs := [-1, -1, -1]
+                    if is_moe_l {
+                        if m.moe_w1_off[l][ei] < 0 { ecidxs[0] = -1 - m.moe_w1_off[l][ei] }
+                        if m.moe_w2_off[l][ei] < 0 { ecidxs[1] = -1 - m.moe_w2_off[l][ei] }
+                        if m.moe_w3_off[l][ei] < 0 { ecidxs[2] = -1 - m.moe_w3_off[l][ei] }
+                    }
+                    $esp := []gpu_metal.StreamSpan{}
+                    $erl := []int{}
+                    eb := build_stream_plan_spans(&m.compact_weights, &ecidxs, $&esp, $&erl)
+                    if is_moe_l && eb > 0 { total_moe_exps += 1 }
+                    if eb > max_exp_bytes { max_exp_bytes = eb }
+                    exp_plans.push(gpu_metal.StreamLayerPlan{layer_idx: l, ring_slot: ei, spans: ~esp, total_bytes: eb})
+                    exp_rel_w1.push(erl[0])
+                    exp_rel_w2.push(erl[1])
+                    exp_rel_w3.push(erl[2])
+                }
+            }
+        }
+        $kv_elem_b := 4
+        if kv_f16 { kv_elem_b = 2 }
+        $kv_l_cnt := ngl
+        if m.cfg.n_kv_layers > 0 && m.cfg.n_kv_layers < kv_l_cnt { kv_l_cnt = m.cfg.n_kv_layers }
+        kv_b := kv_l_cnt * kv_slots * m.cfg.max_seq_len * m.cfg.kv_dim * kv_elem_b * 2
+        $global_b := compact_tensor_bytes(&m.compact_weights, m.embed_off)
+        if can_lm_head && m.lm_head_off < 0 && m.lm_head_off != m.embed_off {
+            global_b += compact_tensor_bytes(&m.compact_weights, m.lm_head_off)
+        }
+        if m.cfg.n_embd_per_layer > 0 {
+            global_b += compact_tensor_bytes(&m.compact_weights, m.ple_tok_embd_off)
+            global_b += compact_tensor_bytes(&m.compact_weights, m.ple_model_proj_off)
+        }
+        $lr_b := logit_rows
+        if lr_b < kv_slots { lr_b = kv_slots }
+        scratch_b := 96 * 1024 * 1024 + lr_b * m.cfg.vocab_size * 4
+        $moe_res_b := 0
+        if want_moe_cache && max_exp_bytes > 0 {
+            if moe_cache_slots_arg > 0 {
+                eff_moe_slots = moe_cache_slots_arg
+                moe_res_b = eff_moe_slots * max_exp_bytes
+            } else {
+                $min_slots := m.cfg.expert_used_count * 2
+                if min_slots < 8 { min_slots = 8 }
+                if min_slots > total_moe_exps && total_moe_exps > 0 { min_slots = total_moe_exps }
+                moe_res_b = min_slots * max_exp_bytes
+            }
+        }
+        fixed_b := kv_b + scratch_b + global_b + 2 * max_layer_bytes + moe_res_b
+        budget_b := eff_budget_mib * 1024 * 1024
+        $rem := budget_b - fixed_b
+        if stream_resident_arg >= 0 {
+            n_resident = stream_resident_arg
+            if n_resident < 0 { n_resident = 0 }
+            if n_resident > ngl { n_resident = ngl }
+        } else {
+            $nr := 0
+            while nr < ngl && layer_bytes[nr] <= rem {
+                rem -= layer_bytes[nr]
+                nr += 1
+            }
+            n_resident = nr
+        }
+        if want_moe_cache && max_exp_bytes > 0 && moe_cache_slots_arg <= 0 {
+            $avail := moe_res_b + rem
+            if avail < moe_res_b { avail = moe_res_b }
+            eff_moe_slots = avail / max_exp_bytes
+            $min_s := m.cfg.expert_used_count
+            if min_s < 4 { min_s = 4 }
+            if eff_moe_slots < min_s { eff_moe_slots = min_s }
+            if total_moe_exps > 0 && eff_moe_slots > total_moe_exps { eff_moe_slots = total_moe_exps }
+        }
+        use_streaming = n_resident < ngl || map_bytes > auto_stream_bytes || stream_resident_arg >= 0 || want_moe_cache
+    }
+
+    << MetalStreamPlan{
+        use_streaming: use_streaming, want_moe_cache: want_moe_cache,
+        n_resident: n_resident, eff_moe_slots: eff_moe_slots,
+        eff_budget_mib: eff_budget_mib, max_exp_bytes: max_exp_bytes,
+        layer_spans: ~layer_spans, layer_rel: ~layer_rel, layer_bytes: ~layer_bytes,
+        exp_plans: ~exp_plans, exp_rel_w1: ~exp_rel_w1, exp_rel_w2: ~exp_rel_w2, exp_rel_w3: ~exp_rel_w3
+    }
+}
+
+fn calc_metal_extra_floats(m &mcore.Model, ngl int) int {
+    $extra_floats := m.final_norm.len + m.rope_cos.len + m.rope_sin.len + m.rope_cos_swa.len + m.rope_sin_swa.len + m.ple_proj_norm.len + 64
+    for l in 0:ngl {
+        extra_floats += m.attn_norms[l].len + m.ffn_norms[l].len
+        if m.has_qk_norm && l < m.q_norms.len && l < m.k_norms.len {
+            extra_floats += m.q_norms[l].len + m.k_norms[l].len
+        }
+        if m.has_post_norms && l < m.post_attn_norms.len && l < m.post_ffn_norms.len {
+            extra_floats += m.post_attn_norms[l].len + m.post_ffn_norms[l].len
+        }
+        if m.has_qkv_bias && l < m.bq.len && l < m.bk.len && l < m.bv.len {
+            extra_floats += m.bq[l].len + m.bk[l].len + m.bv[l].len
+        }
+        if m.cfg.n_embd_per_layer > 0 && l < m.ple_post_norm.len {
+            extra_floats += m.ple_post_norm[l].len
+        }
+    }
+    << extra_floats
+}
+
+fn upload_metal_layer_meta(m &mcore.Model, eng $&gpu_metal.MetalEngine, l int, has_kv_l bool) bool {
+    an := eng.append_f32_slice(&m.attn_norms[l]) >>> (_) { << false }
+    fnm := eng.append_f32_slice(&m.ffn_norms[l]) >>> (_) { << false }
+    $qn := -1
+    $kn := -1
+    if m.has_qk_norm && l < m.q_norms.len && l < m.k_norms.len {
+        if m.q_norms[l].len > 0 {
+            qn = eng.append_f32_slice(&m.q_norms[l]) >>> (_) { << false }
+        }
+        if has_kv_l && m.k_norms[l].len > 0 {
+            kn = eng.append_f32_slice(&m.k_norms[l]) >>> (_) { << false }
+        }
+    }
+    $pan := 0
+    $pfn := 0
+    if m.has_post_norms && l < m.post_attn_norms.len && l < m.post_ffn_norms.len {
+        pan = eng.append_f32_slice(&m.post_attn_norms[l]) >>> (_) { << false }
+        pfn = eng.append_f32_slice(&m.post_ffn_norms[l]) >>> (_) { << false }
+    }
+    $bqo := 0
+    $bko := 0
+    $bvo := 0
+    if m.has_qkv_bias && l < m.bq.len && l < m.bk.len && l < m.bv.len {
+        bqo = eng.append_f32_slice(&m.bq[l]) >>> (_) { << false }
+        bko = eng.append_f32_slice(&m.bk[l]) >>> (_) { << false }
+        bvo = eng.append_f32_slice(&m.bv[l]) >>> (_) { << false }
+    }
+    eng.set_layer_meta(l, an, fnm, qn, kn, pan, pfn, bqo, bko, bvo)
+    << true
+}
+
+fn prepare_zero_copy_spans(m &mcore.Model, eng $&gpu_metal.MetalEngine, ngl int,
+                           can_lm_head bool, map_bytes int, has_concurrent_stream bool) {
+    $raw_do := []int{}
+    $raw_dl := []int{}
+    $sparse_offs := []int{}
+    $sparse_lens := []int{}
+    if can_lm_head {
+        push_compact_span(&m.compact_weights, m.lm_head_off, $&raw_do, $&raw_dl)
+    }
+    if m.embed_off < 0 && (!can_lm_head || m.embed_off != m.lm_head_off) {
+        push_compact_span(&m.compact_weights, m.embed_off, $&sparse_offs, $&sparse_lens)
+    }
+    if m.cfg.n_embd_per_layer > 0 {
+        push_compact_span(&m.compact_weights, m.ple_model_proj_off, $&raw_do, $&raw_dl)
+        push_compact_span(&m.compact_weights, m.ple_tok_embd_off, $&sparse_offs, $&sparse_lens)
+    }
+    for l in 0:ngl {
+        has_kv_l := !m.cfg.is_gemma4 || m.cfg.n_kv_layers <= 0 || l < m.cfg.n_kv_layers
+        k_eq_v_l := m.cfg.is_gemma4 && m.cfg.layer_k_eq_v[l]
+        is_moe_l := m.is_moe && m.moe_layer[l]
+        push_compact_span(&m.compact_weights, m.wq_off[l], $&raw_do, $&raw_dl)
+        if has_kv_l {
+            push_compact_span(&m.compact_weights, m.wk_off[l], $&raw_do, $&raw_dl)
+            if !k_eq_v_l { push_compact_span(&m.compact_weights, m.wv_off[l], $&raw_do, $&raw_dl) }
+        }
+        push_compact_span(&m.compact_weights, m.wo_off[l], $&raw_do, $&raw_dl)
+        if is_moe_l {
+            push_compact_span(&m.compact_weights, m.moe_gate_inp_off[l], $&raw_do, $&raw_dl)
+            for ei in 0:m.cfg.expert_count {
+                push_compact_span(&m.compact_weights, m.moe_w1_off[l][ei], $&raw_do, $&raw_dl)
+                push_compact_span(&m.compact_weights, m.moe_w2_off[l][ei], $&raw_do, $&raw_dl)
+                push_compact_span(&m.compact_weights, m.moe_w3_off[l][ei], $&raw_do, $&raw_dl)
+            }
+            if m.moe_has_shared[l] {
+                push_compact_span(&m.compact_weights, m.moe_sh_w1_off[l], $&raw_do, $&raw_dl)
+                push_compact_span(&m.compact_weights, m.moe_sh_w2_off[l], $&raw_do, $&raw_dl)
+                push_compact_span(&m.compact_weights, m.moe_sh_w3_off[l], $&raw_do, $&raw_dl)
+                if m.moe_has_sh_gate[l] {
+                    push_compact_span(&m.compact_weights, m.moe_sh_gate_inp_off[l], $&raw_do, $&raw_dl)
+                }
+            }
+        } else {
+            push_compact_span(&m.compact_weights, m.w1_off[l], $&raw_do, $&raw_dl)
+            push_compact_span(&m.compact_weights, m.w2_off[l], $&raw_do, $&raw_dl)
+            push_compact_span(&m.compact_weights, m.w3_off[l], $&raw_do, $&raw_dl)
+        }
+        if m.cfg.n_embd_per_layer > 0 {
+            push_compact_span(&m.compact_weights, m.ple_inp_gate_off[l], $&raw_do, $&raw_dl)
+            push_compact_span(&m.compact_weights, m.ple_proj_off[l], $&raw_do, $&raw_dl)
+        }
+    }
+    $dense_offs := []int{}
+    $dense_lens := []int{}
+    sort_merge_spans(&raw_do, &raw_dl, 1048576, $&dense_offs, $&dense_lens)
+    unsafe {
+        eng.prepare_kq_active_spans(m.compact_weights.mappings[0].raw_ptr(), map_bytes, &dense_offs, &dense_lens, &sparse_offs, &sparse_lens, has_concurrent_stream)
+    }
+}
+
+fn load_resident_compact_buf(m &mcore.Model, eng $&gpu_metal.MetalEngine, stream_fd int,
+                             off int, label &string, rel_out $&int) int {
+    $sp := []gpu_metal.StreamSpan{}
+    $rl := []int{}
+    $c := [-1]
+    if off < 0 { c[0] = -1 - off }
+    b_bytes := build_stream_plan_spans(&m.compact_weights, &c, $&sp, $&rl)
+    *rel_out = rl[0]
+    if b_bytes <= 0 { << -1 }
+    bidx := eng.alloc_stream_resident_buf(stream_fd, &sp, b_bytes) >>> (err) {
+        eprintln("gpu_metal: " + (*label) + " (" + err.msg() + ")")
+        << -2
+    }
+    << bidx
+}
+
+pub fn init_model_metal(m $&mcore.Model, gpu_layers_arg int, kv_slots int, batch_cap int, kv_f16 bool,
+                        mem_budget_mib int, auto_budget_mib int, stream_resident_arg int, logit_rows int,
+                        moe_cache_slots_arg int, has_concurrent_stream bool) {
+    if gpu_layers_arg == 0 { << }
+    $ngl := gpu_layers_arg
+    if ngl < 0 || ngl > m.cfg.n_layers { ngl = m.cfg.n_layers }
+    if ngl <= 0 { << }
+    if !validate_metal_model(m, ngl) { << }
+
+    $dummy_maps := []int{}
+    for mi in 0:m.compact_weights.mappings.len { dummy_maps.push(mi + 1) }
+    lm_pre := resolve_metal_binding(m, m.lm_head_off, m.lm_head_q4, m.lm_head_q8, m.lm_head_p4, &dummy_maps, 999)
+    can_lm_head := (ngl == m.cfg.n_layers) && (lm_pre.kind >= 0)
+
+    extra_floats := calc_metal_extra_floats(m, ngl)
+    spec := build_metal_spec(m, ngl, kv_slots, batch_cap, kv_f16, can_lm_head, logit_rows)
+    $map_bytes := 0
+    if m.compact_weights.mappings.len > 0 { map_bytes = m.compact_weights.mappings[0].len() }
+
+    $sp := plan_metal_streaming(m, ngl, kv_slots, kv_f16, can_lm_head, mem_budget_mib, auto_budget_mib, stream_resident_arg, logit_rows, moe_cache_slots_arg, map_bytes)
+    use_streaming := sp.use_streaming
+
+    $w_ptr := ffi.null()
+    $q4_qp := ffi.null()
+    $q4_sp := ffi.null()
+    $q8_qp := ffi.null()
+    $q8_sp := ffi.null()
+    unsafe {
+        if m.weights.len > 0 { w_ptr = ffi.f32_ptr(&m.weights) }
+        if m.q4_p4k4_qs.len > 0 { q4_qp = ffi.bytes_ptr(&m.q4_p4k4_qs) }
+        if m.q4_p4k4_scales.len > 0 { q4_sp = ffi.u16_ptr(&m.q4_p4k4_scales) }
+        if m.q8_p4k4_qs.len > 0 { q8_qp = ffi.i8_ptr(&m.q8_p4k4_qs) }
+        if m.q8_p4k4_scales.len > 0 { q8_sp = ffi.u16_ptr(&m.q8_p4k4_scales) }
+    }
+    $eng := gpu_metal.create(spec,
+        w_ptr, m.weights.len,
+        q4_qp, m.q4_p4k4_qs.len, q4_sp, m.q4_p4k4_scales.len,
+        q8_qp, m.q8_p4k4_qs.len, q8_sp, m.q8_p4k4_scales.len,
+        extra_floats) >>> (err) {
+        eprintln("gpu_metal: init failed (" + err.msg() + "), falling back to CPU")
+        <<
+    }
+
+    $kq_map_bufs := []int{}
+    $kq_data_buf := -1
+    if !use_streaming {
+        for mi in 0:m.compact_weights.mappings.len {
+            $bidx := -1
+            unsafe {
+                bidx = eng.bind_kq_region(m.compact_weights.mappings[mi].raw_ptr(), m.compact_weights.mappings[mi].len()) >>> (err) {
+                    eprintln("gpu_metal: kq mmap bind failed (" + err.msg() + "), falling back to CPU")
+                    eng.close()
+                    <<
+                }
+            }
+            kq_map_bufs.push(bidx)
+        }
+        if m.compact_weights.data.len > 0 {
+            unsafe {
+                kq_data_buf = eng.bind_kq_region(ffi.str_ptr(&m.compact_weights.data), m.compact_weights.data.len) >>> (err) {
+                    eprintln("gpu_metal: kq buffer bind failed (" + err.msg() + "), falling back to CPU")
+                    eng.close()
+                    <<
+                }
+            }
+        }
+    }
+
+    fn_off := eng.append_f32_slice(&m.final_norm) >>> (_) { eng.close()
+        <<
+    }
+    eng.set_final_norm_off(fn_off)
+    rcos_off := eng.append_f32_slice(&m.rope_cos) >>> (_) { eng.close()
+        <<
+    }
+    rsin_off := eng.append_f32_slice(&m.rope_sin) >>> (_) { eng.close()
+        <<
+    }
+    eng.set_rope_offs(rcos_off, rsin_off)
+    if m.rope_cos_swa.len > 0 && m.rope_sin_swa.len > 0 {
+        scos_off := eng.append_f32_slice(&m.rope_cos_swa) >>> (_) { eng.close()
+            <<
+        }
+        ssin_off := eng.append_f32_slice(&m.rope_sin_swa) >>> (_) { eng.close()
+            <<
+        }
+        eng.set_rope_swa_offs(scos_off, ssin_off)
+    }
+
+    $stream_fd := -1
+    if use_streaming {
+        stream_fd = gpu_metal.stream_open_nocache(&m.source_path) >>> (err) {
+            eprintln("gpu_metal: streaming open failed (" + err.msg() + "), falling back to CPU")
+            eng.close()
+            <<
+        }
+    }
+
+    if m.cfg.n_embd_per_layer > 0 {
+        ppn_off := eng.append_f32_slice(&m.ple_proj_norm) >>> (_) {
+            gpu_metal.stream_close_fd(stream_fd)
+            eng.close()
+            <<
+        }
+        $pt_bidx := -1
+        $pt_rel := -1
+        $pp_bidx := -1
+        $pp_rel := -1
+        if use_streaming {
+            pt_bidx = load_resident_compact_buf(m, $&eng, stream_fd, m.ple_tok_embd_off, &"resident PLE tok load failed", $&pt_rel)
+            if pt_bidx == -2 { gpu_metal.stream_close_fd(stream_fd)
+                eng.close()
+                <<
+            }
+            pp_bidx = load_resident_compact_buf(m, $&eng, stream_fd, m.ple_model_proj_off, &"resident PLE proj load failed", $&pp_rel)
+            if pp_bidx == -2 { gpu_metal.stream_close_fd(stream_fd)
+                eng.close()
+                <<
+            }
+        }
+        ptok_b := bind_metal_w(m, use_streaming, m.ple_tok_embd_off, false, false, false, pt_bidx, pt_rel, &kq_map_bufs, kq_data_buf)
+        pprj_b := bind_metal_w(m, use_streaming, m.ple_model_proj_off, false, false, false, pp_bidx, pp_rel, &kq_map_bufs, kq_data_buf)
+        eng.set_ple_global(ptok_b, pprj_b, ppn_off)
+    }
+
+    $plans := []gpu_metal.StreamLayerPlan{}
+    $max_stream_bytes := 0
+    if use_streaming {
+        for l in sp.n_resident:ngl {
+            if sp.layer_bytes[l] > max_stream_bytes { max_stream_bytes = sp.layer_bytes[l] }
+            $sp_copy := []gpu_metal.StreamSpan{}
+            for si in 0:sp.layer_spans[l].len { sp_copy.push(sp.layer_spans[l][si]) }
+            plans.push(gpu_metal.StreamLayerPlan{
+                layer_idx: l,
+                ring_slot: (l - sp.n_resident) & 1,
+                spans: ~sp_copy,
+                total_bytes: sp.layer_bytes[l]
+            })
+        }
+    }
+    has_stream_plans := plans.len > 0
+    if use_streaming && has_stream_plans {
+        _ := eng.enable_streaming(stream_fd, sp.n_resident, max_stream_bytes, ~plans) >>> (err) {
+            eprintln("gpu_metal: stream ring init failed (" + err.msg() + ")")
+            gpu_metal.stream_close_fd(stream_fd)
+            eng.close()
+            <<
+        }
+    }
+    if use_streaming && sp.want_moe_cache && sp.eff_moe_slots > 0 {
+        _ := eng.enable_moe_cache(stream_fd, sp.eff_moe_slots, sp.max_exp_bytes, ~sp.exp_plans) >>> (err) {
+            eprintln("gpu_metal: moe cache init failed (" + err.msg() + ")")
+            gpu_metal.stream_close_fd(stream_fd)
+            eng.close()
+            <<
+        }
+    }
+
+    $empty_bias := []f32{}
+    for l in 0:ngl {
+        has_kv_l := !m.cfg.is_gemma4 || m.cfg.n_kv_layers <= 0 || l < m.cfg.n_kv_layers
+        k_eq_v_l := m.cfg.is_gemma4 && m.cfg.layer_k_eq_v[l]
+        if !upload_metal_layer_meta(m, $&eng, l, has_kv_l) { eng.close()
+            <<
+        }
+
+        $l_bidx := -1
+        if use_streaming {
+            if l < sp.n_resident {
+                if sp.layer_bytes[l] > 0 {
+                    l_bidx = eng.alloc_stream_resident_buf(stream_fd, &sp.layer_spans[l], sp.layer_bytes[l]) >>> (err) {
+                        eprintln("gpu_metal: resident layer load failed (" + err.msg() + ")")
+                        eng.close()
+                        <<
+                    }
+                }
+            } else {
+                l_bidx = eng.ring_buf_for_slot((l - sp.n_resident) & 1)
+            }
+        }
+        $r0 := -1
+        $r1 := -1
+        $r2 := -1
+        $r3 := -1
+        $r4 := -1
+        $r5 := -1
+        $r6 := -1
+        $r7 := -1
+        $r8 := -1
+        $r9 := -1
+        $r10 := -1
+        $r11 := -1
+        $r12 := -1
+        $r13 := -1
+        if use_streaming {
+            r0 = sp.layer_rel[l][0]
+            r1 = sp.layer_rel[l][1]
+            r2 = sp.layer_rel[l][2]
+            r3 = sp.layer_rel[l][3]
+            r4 = sp.layer_rel[l][4]
+            r5 = sp.layer_rel[l][5]
+            r6 = sp.layer_rel[l][6]
+            r7 = sp.layer_rel[l][7]
+            r8 = sp.layer_rel[l][8]
+            r9 = sp.layer_rel[l][9]
+            r10 = sp.layer_rel[l][10]
+            r11 = sp.layer_rel[l][11]
+            r12 = sp.layer_rel[l][12]
+            r13 = sp.layer_rel[l][13]
+        }
+
+        is_moe_l := m.is_moe && m.moe_layer[l]
+        wq_b := bind_metal_w(m, use_streaming, m.wq_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, r0, &kq_map_bufs, kq_data_buf)
+        $wk_b := gpu_metal.empty_binding()
+        $wv_b := gpu_metal.empty_binding()
+        if has_kv_l {
+            wk_b = bind_metal_w(m, use_streaming, m.wk_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, r1, &kq_map_bufs, kq_data_buf)
+            if !k_eq_v_l {
+                wv_b = bind_metal_w(m, use_streaming, m.wv_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, r2, &kq_map_bufs, kq_data_buf)
+            }
+        }
+        wo_b := bind_metal_w(m, use_streaming, m.wo_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, r3, &kq_map_bufs, kq_data_buf)
+        $w1_b := gpu_metal.empty_binding()
+        $w2_b := gpu_metal.empty_binding()
+        $w3_b := gpu_metal.empty_binding()
+        if !is_moe_l {
+            w1_b = bind_metal_w(m, use_streaming, m.w1_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, r4, &kq_map_bufs, kq_data_buf)
+            w2_b = bind_metal_w(m, use_streaming, m.w2_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, r5, &kq_map_bufs, kq_data_buf)
+            w3_b = bind_metal_w(m, use_streaming, m.w3_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, r6, &kq_map_bufs, kq_data_buf)
+        }
+        eng.set_layer_weights(l, wq_b, wk_b, wv_b, wo_b, w1_b, w2_b, w3_b)
+
+        if is_moe_l {
+            gate_b := bind_metal_w(m, use_streaming, m.moe_gate_inp_off[l], false, false, false, l_bidx, r9, &kq_map_bufs, kq_data_buf)
+            $ew1 := []gpu_metal.MatrixBinding{}
+            $ew2 := []gpu_metal.MatrixBinding{}
+            $ew3 := []gpu_metal.MatrixBinding{}
+            for ei in 0:m.cfg.expert_count {
+                $er1 := -1
+                $er2 := -1
+                $er3 := -1
+                if use_streaming {
+                    k_exp := l * m.cfg.expert_count + ei
+                    er1 = sp.exp_rel_w1[k_exp]
+                    er2 = sp.exp_rel_w2[k_exp]
+                    er3 = sp.exp_rel_w3[k_exp]
+                }
+                ew1.push(bind_metal_w(m, use_streaming, m.moe_w1_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, 0, er1, &kq_map_bufs, kq_data_buf))
+                ew2.push(bind_metal_w(m, use_streaming, m.moe_w2_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, 0, er2, &kq_map_bufs, kq_data_buf))
+                ew3.push(bind_metal_w(m, use_streaming, m.moe_w3_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, 0, er3, &kq_map_bufs, kq_data_buf))
+            }
+            $sh1 := gpu_metal.empty_binding()
+            $sh2 := gpu_metal.empty_binding()
+            $sh3 := gpu_metal.empty_binding()
+            $shg := gpu_metal.empty_binding()
+            if m.moe_has_shared[l] {
+                sh1 = bind_metal_w(m, use_streaming, m.moe_sh_w1_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, r10, &kq_map_bufs, kq_data_buf)
+                sh2 = bind_metal_w(m, use_streaming, m.moe_sh_w2_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, r11, &kq_map_bufs, kq_data_buf)
+                sh3 = bind_metal_w(m, use_streaming, m.moe_sh_w3_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, r12, &kq_map_bufs, kq_data_buf)
+                if m.moe_has_sh_gate[l] {
+                    shg = bind_metal_w(m, use_streaming, m.moe_sh_gate_inp_off[l], false, false, false, l_bidx, r13, &kq_map_bufs, kq_data_buf)
+                }
+            }
+            $eb := &empty_bias
+            if l < m.moe_exp_probs_bias.len { eb = &m.moe_exp_probs_bias[l] }
+            eng.set_layer_moe(l, true, gate_b, eb, &ew1, &ew2, &ew3, m.moe_has_shared[l], sh1, sh2, sh3, m.moe_has_sh_gate[l], shg)
+        }
+        if m.cfg.is_gemma4 {
+            $ple_ig_b := gpu_metal.empty_binding()
+            $ple_pr_b := gpu_metal.empty_binding()
+            $ple_pn_off := 0
+            if m.cfg.n_embd_per_layer > 0 {
+                ple_ig_b = bind_metal_w(m, use_streaming, m.ple_inp_gate_off[l], false, false, false, l_bidx, r7, &kq_map_bufs, kq_data_buf)
+                ple_pr_b = bind_metal_w(m, use_streaming, m.ple_proj_off[l], false, false, false, l_bidx, r8, &kq_map_bufs, kq_data_buf)
+                ple_pn_off = eng.append_f32_slice(&m.ple_post_norm[l]) >>> (_) { eng.close()
+                    <<
+                }
+            }
+            $los := f32(1.0)
+            if m.layer_output_scale.len > l { los = m.layer_output_scale[l] }
+            eng.set_layer_gemma4(l, m.cfg.layer_is_swa[l], m.cfg.layer_head_dim[l], m.cfg.layer_n_kv_heads[l], m.cfg.layer_hidden_dim[l], m.cfg.layer_kv_source[l], k_eq_v_l, los, ple_ig_b, ple_pr_b, ple_pn_off)
+        }
+    }
+
+    if use_streaming {
+        $emb_rel := -1
+        emb_bidx := load_resident_compact_buf(m, $&eng, stream_fd, m.embed_off, &"resident embed load failed", $&emb_rel)
+        if emb_bidx == -2 {
+            if !has_stream_plans { gpu_metal.stream_close_fd(stream_fd) }
+            eng.close()
+            <<
+        }
+        emb_b := resolve_metal_stream_binding(m, m.embed_off, m.embed_q4 || m.embed_p4, false, m.embed_p4, emb_bidx, emb_rel)
+        eng.set_embed_binding(emb_b)
+
+        $lm_bidx := emb_bidx
+        $lm_reloff := emb_rel
+        if can_lm_head && m.lm_head_off != m.embed_off {
+            lm_bidx = load_resident_compact_buf(m, $&eng, stream_fd, m.lm_head_off, &"resident lm_head load failed", $&lm_reloff)
+            if lm_bidx == -2 {
+                if !has_stream_plans { gpu_metal.stream_close_fd(stream_fd) }
+                eng.close()
+                <<
+            }
+        }
+        lm_b := resolve_metal_stream_binding(m, m.lm_head_off, m.lm_head_q4, m.lm_head_q8, m.lm_head_p4, lm_bidx, lm_reloff)
+        eng.set_lm_head_binding(lm_b)
+        eng.has_lm_head = (lm_b.kind >= 0) && (ngl == m.cfg.n_layers)
+        if !has_stream_plans && !sp.want_moe_cache {
+            gpu_metal.stream_close_fd(stream_fd)
+        } else if has_stream_plans {
+            eng.start_initial_stream_prefetch()
+        }
+        if m.compact_weights.mappings.len > 0 {
+            advise_dontneed_quiet(&m.compact_weights.mappings[0], map_bytes)
+        }
+        eprintln("gpu_metal: streaming enabled (resident=" + str(sp.n_resident) + "/" + str(ngl) + " layers, ring=" + str(eng.stream_ring_bytes / (1024 * 1024)) + " MiB, moe_slots=" + str(eng.moe_cache_slots) + ", budget=" + str(sp.eff_budget_mib) + " MiB)")
+    } else {
+        emb_b := resolve_metal_binding(m, m.embed_off, m.embed_q4 || m.embed_p4, false, m.embed_p4, &kq_map_bufs, kq_data_buf)
+        eng.set_embed_binding(emb_b)
+        lm_b := resolve_metal_binding(m, m.lm_head_off, m.lm_head_q4, m.lm_head_q8, m.lm_head_p4, &kq_map_bufs, kq_data_buf)
+        eng.set_lm_head_binding(lm_b)
+        eng.has_lm_head = (lm_b.kind >= 0) && (ngl == m.cfg.n_layers)
+        if eng.zero_copy_kq && m.compact_weights.mappings.len == 1 && map_bytes >= 64 * 1024 * 1024 {
+            prepare_zero_copy_spans(m, $&eng, ngl, can_lm_head, map_bytes, has_concurrent_stream)
+        }
+    }
+    m.metal = eng
+}

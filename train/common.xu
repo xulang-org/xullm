@@ -1,0 +1,415 @@
+@train
+
+#common
+#encoding/json
+#engine
+#errors
+#loader
+#math
+#mcore
+#os
+#strconv
+#tensor
+#tokenizer
+
+pub struct SftSample {
+    pub ids []int
+    pub mask_start int
+}
+
+struct CachedSample {
+    n_pairs int
+    mask_start int
+    tokens []int
+    h_cache []f32
+    b_cache []f32
+}
+
+struct DpoPair {
+    chosen_ids []int
+    rejected_ids []int
+    c_mask int
+    r_mask int
+}
+
+struct CachedDpoPair {
+    c CachedSample
+    r CachedSample
+    ref_chosen_logp f64
+    ref_rejected_logp f64
+}
+
+struct LoraTrainCtx {
+    vocab int
+    dim int
+    rank int
+    alpha f64
+    scale f64
+    a_mat []f32
+    b_mat []f32
+    m_a []f32
+    v_a []f32
+    m_b []f32
+    v_b []f32
+    d_a []f32
+    d_b []f32
+    h_row []f32
+    lrow []f32
+    dlogits []f32
+    empty_dx []f32
+}
+
+fn new_lora_train_ctx(vocab int, dim int, rank int, alpha f64) LoraTrainCtx {
+    $a_mat := common.alloc_zeros(rank * dim)
+    $rng := 1337
+    for i in 0:(rank * dim) {
+        rng = (rng * 1103515245 + 12345) & 0x7fffffff
+        a_mat[i] = f32(((f64(rng % 2001) / 1000.0) - 1.0) * 0.05)
+    }
+    << LoraTrainCtx{
+        vocab: vocab, dim: dim, rank: rank, alpha: alpha, scale: alpha / f64(rank),
+        a_mat: ~a_mat,
+        b_mat: common.alloc_zeros(vocab * rank),
+        m_a: common.alloc_zeros(rank * dim),
+        v_a: common.alloc_zeros(rank * dim),
+        m_b: common.alloc_zeros(vocab * rank),
+        v_b: common.alloc_zeros(vocab * rank),
+        d_a: common.alloc_zeros(rank * dim),
+        d_b: common.alloc_zeros(vocab * rank),
+        h_row: common.alloc_zeros(dim),
+        lrow: common.alloc_zeros(vocab),
+        dlogits: common.alloc_zeros(vocab),
+        empty_dx: []f32{}
+    }
+}
+
+fn lora_zero_grads(ctx $&LoraTrainCtx) {
+    a_len := ctx.rank * ctx.dim
+    b_len := ctx.vocab * ctx.rank
+    for i in 0:a_len { ctx.d_a[i] = f32(0) }
+    for i in 0:b_len { ctx.d_b[i] = f32(0) }
+}
+
+fn lora_step_adamw(ctx $&LoraTrainCtx, inv_scale f32, max_grad_norm f64, cur_lr f64, step int) {
+    a_len := ctx.rank * ctx.dim
+    b_len := ctx.vocab * ctx.rank
+    for i in 0:a_len { ctx.d_a[i] = ctx.d_a[i] * inv_scale }
+    for i in 0:b_len { ctx.d_b[i] = ctx.d_b[i] * inv_scale }
+    if max_grad_norm > 0.0 {
+        _ := tensor.grad_clip_norm_f32($&ctx.d_a, a_len, f32(max_grad_norm))
+        _ := tensor.grad_clip_norm_f32($&ctx.d_b, b_len, f32(max_grad_norm))
+    }
+    tensor.adamw_step_f32($&ctx.a_mat, &ctx.d_a, $&ctx.m_a, $&ctx.v_a, a_len, f32(cur_lr), f32(0.9), f32(0.999), f32(1e-8), f32(0.0), step)
+    tensor.adamw_step_f32($&ctx.b_mat, &ctx.d_b, $&ctx.m_b, $&ctx.v_b, b_len, f32(cur_lr), f32(0.9), f32(0.999), f32(1e-8), f32(0.0), step)
+}
+
+fn lora_save_outputs(ctx &LoraTrainCtx, kv &mcore.PagedKvCache, out_path &string, save_ckpt_path &string, steps int) int {
+    _ := write_lora_safetensors(out_path, &ctx.a_mat, &ctx.b_mat, ctx.vocab, ctx.dim, ctx.rank, ctx.alpha) >>>
+    if save_ckpt_path.len > 0 {
+        _ := write_lora_ckpt_safetensors(save_ckpt_path, &ctx.a_mat, &ctx.b_mat, &ctx.m_a, &ctx.v_a, &ctx.m_b, &ctx.v_b, ctx.vocab, ctx.dim, ctx.rank, ctx.alpha, steps) >>>
+        println("saved_ckpt:" + (*save_ckpt_path))
+    }
+    println("saved_adapter:" + (*out_path))
+    println("kv_free_after:" + str(kv.free_top) + "/" + str(kv.num_blocks))
+    << 0
+}
+
+fn write_lora_safetensors(out_path &string, a_mat &[]f32, b_mat &[]f32,
+                          vocab int, dim int, rank int, alpha f64) int {
+    a_bytes := rank * dim * 4
+    b_bytes := vocab * rank * 4
+    r_str := str(rank)
+    alpha_str := strconv.append_float("", alpha, 102, 4)
+    hdr_json := "{\"__metadata__\":{\"r\":" + json.quote(&r_str) +
+                ",\"lora_alpha\":" + json.quote(&alpha_str) +
+                "},\"base_model.model.lm_head.lora_A.weight\":{\"dtype\":\"F32\",\"shape\":[" +
+                str(rank) + "," + str(dim) + "],\"data_offsets\":[0," + str(a_bytes) +
+                "]},\"base_model.model.lm_head.lora_B.weight\":{\"dtype\":\"F32\",\"shape\":[" +
+                str(vocab) + "," + str(rank) + "],\"data_offsets\":[" + str(a_bytes) + "," +
+                str(a_bytes + b_bytes) + "]}}"
+    $out := ""
+    common.push_u64_le($&out, hdr_json.len)
+    out.push_str(hdr_json)
+    common.push_f32_array_le($&out, a_mat)
+    common.push_f32_array_le($&out, b_mat)
+    _ := os.write(*out_path, out) >>>
+    << 0
+}
+
+fn write_lora_ckpt_safetensors(ckpt_path &string, a_mat &[]f32, b_mat &[]f32,
+                               m_a &[]f32, v_a &[]f32, m_b &[]f32, v_b &[]f32,
+                               vocab int, dim int, rank int, alpha f64, step int) int {
+    a_bytes := rank * dim * 4
+    b_bytes := vocab * rank * 4
+    r_str := str(rank)
+    s_str := str(step)
+    alpha_str := strconv.append_float("", alpha, 102, 4)
+    o0 := 0
+    o1 := a_bytes
+    o2 := o1 + b_bytes
+    o3 := o2 + a_bytes
+    o4 := o3 + a_bytes
+    o5 := o4 + b_bytes
+    o6 := o5 + b_bytes
+    hdr_json := "{\"__metadata__\":{\"r\":" + json.quote(&r_str) +
+                ",\"lora_alpha\":" + json.quote(&alpha_str) +
+                ",\"step\":" + json.quote(&s_str) +
+                "},\"base_model.model.lm_head.lora_A.weight\":{\"dtype\":\"F32\",\"shape\":[" +
+                str(rank) + "," + str(dim) + "],\"data_offsets\":[0," + str(o1) +
+                "]},\"base_model.model.lm_head.lora_B.weight\":{\"dtype\":\"F32\",\"shape\":[" +
+                str(vocab) + "," + str(rank) + "],\"data_offsets\":[" + str(o1) + "," + str(o2) +
+                "]},\"m_a\":{\"dtype\":\"F32\",\"shape\":[" +
+                str(rank) + "," + str(dim) + "],\"data_offsets\":[" + str(o2) + "," + str(o3) +
+                "]},\"v_a\":{\"dtype\":\"F32\",\"shape\":[" +
+                str(rank) + "," + str(dim) + "],\"data_offsets\":[" + str(o3) + "," + str(o4) +
+                "]},\"m_b\":{\"dtype\":\"F32\",\"shape\":[" +
+                str(vocab) + "," + str(rank) + "],\"data_offsets\":[" + str(o4) + "," + str(o5) +
+                "]},\"v_b\":{\"dtype\":\"F32\",\"shape\":[" +
+                str(vocab) + "," + str(rank) + "],\"data_offsets\":[" + str(o5) + "," + str(o6) + "]}}"
+    $out := ""
+    common.push_u64_le($&out, hdr_json.len)
+    out.push_str(hdr_json)
+    common.push_f32_array_le($&out, a_mat)
+    common.push_f32_array_le($&out, b_mat)
+    common.push_f32_array_le($&out, m_a)
+    common.push_f32_array_le($&out, v_a)
+    common.push_f32_array_le($&out, m_b)
+    common.push_f32_array_le($&out, v_b)
+    _ := os.write(*ckpt_path, out) >>>
+    << 0
+}
+
+fn copy_f32_into(dst $&[]f32, src &[]f32) {
+    for i in 0:src.len {
+        if i < dst.len { dst[i] = src[i] }
+    }
+}
+
+fn load_lora_ckpt_safetensors(ckpt_path &string, ctx $&LoraTrainCtx) int {
+    raw := os.read((*ckpt_path) + "") >>>
+    if raw.len < 8 { >> errors.new("invalid train checkpoint file") }
+    hlen := common.read_u64_le(&raw, 0)
+    if hlen <= 0 || hlen > raw.len - 8 { >> errors.new("invalid train checkpoint header") }
+    base := 8 + hlen
+    hstr := raw[8:base]
+    doc := json.parse(&hstr) >>>
+    root := doc.root()
+    if !doc.is_dict(root) { >> errors.new("invalid train checkpoint JSON") }
+    meta := common.doc_get_or(&doc, root, "__metadata__", -1)
+    step_s := common.doc_str_node_or(&doc, common.doc_get_or(&doc, meta, "step", -1), "0")
+    res_step := common.try_parse_int_or(&step_s, 0)
+    $rk := ctx.rank
+    la := loader.read_safetensor_2d(&raw, base, &doc, root, &"base_model.model.lm_head.lora_A.weight", ctx.rank, ctx.dim, true, $&rk) >>>
+    lb := loader.read_safetensor_2d(&raw, base, &doc, root, &"base_model.model.lm_head.lora_B.weight", ctx.vocab, ctx.rank, false, $&rk) >>>
+    lma := loader.read_safetensor_2d(&raw, base, &doc, root, &"m_a", ctx.rank, ctx.dim, true, $&rk) >>>
+    lva := loader.read_safetensor_2d(&raw, base, &doc, root, &"v_a", ctx.rank, ctx.dim, true, $&rk) >>>
+    lmb := loader.read_safetensor_2d(&raw, base, &doc, root, &"m_b", ctx.vocab, ctx.rank, false, $&rk) >>>
+    lvb := loader.read_safetensor_2d(&raw, base, &doc, root, &"v_b", ctx.vocab, ctx.rank, false, $&rk) >>>
+    copy_f32_into($&ctx.a_mat, &la)
+    copy_f32_into($&ctx.b_mat, &lb)
+    copy_f32_into($&ctx.m_a, &lma)
+    copy_f32_into($&ctx.v_a, &lva)
+    copy_f32_into($&ctx.m_b, &lmb)
+    copy_f32_into($&ctx.v_b, &lvb)
+    << res_step
+}
+
+fn concat_id_lists(a &[]int, b &[]int) []int {
+    $out := []int{}
+    out.reserve(a.len + b.len)
+    for i in 0:a.len { out.push(a[i]) }
+    for i in 0:b.len { out.push(b[i]) }
+    << out
+}
+
+fn json_int_array_or(doc &json.Doc, obj int, key string) []int {
+    $out := []int{}
+    if !doc.has(obj, key + "") { << out }
+    ln := doc.get(obj, key + "") >>> (_) { << out }
+    if !doc.is_list(ln) { << out }
+    cnt := doc.count(ln)
+    out.reserve(cnt)
+    for i in 0:cnt {
+        el := doc.at(ln, i) >>> (_) { << []int{} }
+        if !doc.is_number(el) { << []int{} }
+        v := doc.as_int(el) >>> (_) { << []int{} }
+        out.push(v)
+    }
+    << out
+}
+
+fn encode_sft_prompt_completion(m &mcore.Model, prompt &string, comp &string) SftSample {
+    $p_ids := []int{}
+    if prompt.len > 0 { p_ids = tokenizer.encode_prompt(m, prompt) }
+    $c_ids := []int{}
+    if comp.len > 0 { c_ids = tokenizer.encode_prompt(m, comp) }
+    $full := concat_id_lists(&p_ids, &c_ids)
+    $ms := p_ids.len
+    if ms < 1 { ms = 1 }
+    << SftSample{ids: ~full, mask_start: ms}
+}
+
+pub fn load_sft_dataset(m &mcore.Model, ds_path &string) []SftSample {
+    raw := os.read((*ds_path) + "") >>>
+    lines := common.split_lines_trim(&raw)
+    $out := []SftSample{}
+    for li in 0:lines.len {
+        doc := json.parse(&lines[li])
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            >> errors.new("invalid SFT JSONL line " + str(li + 1))
+        }
+        root := doc.root()
+        if doc.has(root, "prompt_ids") && doc.has(root, "completion_ids") {
+            p_ids := json_int_array_or(&doc, root, "prompt_ids")
+            c_ids := json_int_array_or(&doc, root, "completion_ids")
+            $full := concat_id_lists(&p_ids, &c_ids)
+            if full.len < 2 { >> errors.new("SFT sample too short at line " + str(li + 1)) }
+            $ms := p_ids.len
+            if ms < 1 { ms = 1 }
+            out.push(SftSample{ids: ~full, mask_start: ms})
+        } else if doc.has(root, "prompt") && doc.has(root, "completion") {
+            p_s := common.doc_str_node_or(&doc, common.doc_get_or(&doc, root, "prompt", -1), "")
+            c_s := common.doc_str_node_or(&doc, common.doc_get_or(&doc, root, "completion", -1), "")
+            s := encode_sft_prompt_completion(m, &p_s, &c_s)
+            if s.ids.len < 2 { >> errors.new("SFT sample too short at line " + str(li + 1)) }
+            out.push(~s)
+        } else if doc.has(root, "messages") {
+            msgs := common.doc_get_or(&doc, root, "messages", -1)
+            if msgs < 0 || !doc.is_list(msgs) || doc.count(msgs) < 2 {
+                >> errors.new("invalid messages SFT sample at line " + str(li + 1))
+            }
+            mcnt := doc.count(msgs)
+            $p_str := ""
+            $c_str := ""
+            for mi in 0:(mcnt - 1) {
+                mn := doc.at(msgs, mi) >>>
+                c_txt := common.doc_str_node_or(&doc, common.doc_get_or(&doc, mn, "content", -1), "")
+                if mi > 0 { p_str = p_str + "\n" }
+                p_str = p_str + c_txt
+            }
+            last_m := doc.at(msgs, mcnt - 1) >>>
+            c_str = common.doc_str_node_or(&doc, common.doc_get_or(&doc, last_m, "content", -1), "")
+            s := encode_sft_prompt_completion(m, &p_str, &c_str)
+            if s.ids.len < 2 { >> errors.new("SFT sample too short at line " + str(li + 1)) }
+            out.push(~s)
+        } else {
+            >> errors.new("SFT JSONL requires prompt/completion, prompt_ids/completion_ids, or messages")
+        }
+    }
+    if out.len == 0 { >> errors.new("empty SFT dataset: " + (*ds_path)) }
+    << out
+}
+
+fn forward_hidden_and_logits(m &mcore.Model, kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+                             tok int, pos int) int {
+    dim := m.cfg.dim
+    vocab := m.cfg.vocab_size
+    _ := engine.forward_token_hidden(m, kv, sc, 0, tok, pos, true) >>> (err) {
+        mcore.kv_free_slot(kv, 0)
+        >> err
+    }
+    if (m.lm_head_q4 || m.lm_head_q8) {
+        engine.quantize_q8_0(&sc.xb, $&sc.xq, $&sc.xs, dim)
+    }
+    _ := engine.matvec_dispatch(m, m.lm_head_q4, m.lm_head_q8, m.lm_head_p4, true, $&sc.logits, &sc.xb, &sc.xq, &sc.xs, m.lm_head_off, vocab, dim) >>> (err) {
+        mcore.kv_free_slot(kv, 0)
+        >> err
+    }
+    << 0
+}
+
+fn cache_sample_logits(m &mcore.Model, kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+                       toks &[]int, mask_start int) CachedSample {
+    if toks.len < 2 { >> errors.new("sequence needs at least 2 tokens") }
+    dim := m.cfg.dim
+    vocab := m.cfg.vocab_size
+    n_pairs := toks.len - 1
+    $h_cache := common.alloc_zeros(n_pairs * dim)
+    $b_cache := common.alloc_zeros(n_pairs * vocab)
+    $tcopy := []int{}
+    tcopy.reserve(toks.len)
+    for i in 0:toks.len { tcopy.push(toks[i]) }
+    for t in 0:n_pairs {
+        _ := forward_hidden_and_logits(m, kv, sc, toks[t], t) >>>
+        h_base := t * dim
+        for i in 0:dim { h_cache[h_base + i] = sc.xb[i] }
+        b_base := t * vocab
+        for i in 0:vocab { b_cache[b_base + i] = sc.logits[i] }
+    }
+    mcore.kv_free_slot(kv, 0)
+    << CachedSample{n_pairs: n_pairs, mask_start: mask_start, tokens: ~tcopy, h_cache: ~h_cache, b_cache: ~b_cache}
+}
+
+fn compute_scheduled_lr(base_lr f64, step int, total_steps int, warmup_steps int, lr_cosine bool) f64 {
+    if warmup_steps > 0 && step <= warmup_steps {
+        << base_lr * (f64(step) / f64(warmup_steps))
+    }
+    if lr_cosine {
+        rem := total_steps - warmup_steps
+        if rem > 0 {
+            $prog := f64(step - warmup_steps) / f64(rem)
+            if prog < 0.0 { prog = 0.0 }
+            if prog > 1.0 { prog = 1.0 }
+            cos_v := math.cos(3.141592653589793 * prog)
+            << base_lr * (0.1 + 0.9 * 0.5 * (1.0 + cos_v))
+        }
+    }
+    << base_lr
+}
+
+fn sample_sum_logp_cached(cs &CachedSample, vocab int) f64 {
+    $tot := 0.0
+    $lrow := common.alloc_zeros(vocab)
+    for t in 0:cs.n_pairs {
+        if (t + 1) < cs.mask_start { -> }
+        b_base := t * vocab
+        for i in 0:vocab { lrow[i] = cs.b_cache[b_base + i] }
+        tot += engine.seq_sum_logp(&lrow, vocab, cs.tokens[t + 1])
+    }
+    << tot
+}
+
+fn count_unmasked_tokens(cs &CachedSample) int {
+    $tc := 0
+    for t in 0:cs.n_pairs {
+        if (t + 1) >= cs.mask_start { tc += 1 }
+    }
+    if tc < 1 { tc = 1 }
+    << tc
+}
+
+fn accumulate_policy_side_grad(cs &CachedSample, ctx $&LoraTrainCtx, weight f64) {
+    dim := ctx.dim
+    vocab := ctx.vocab
+    for t in 0:cs.n_pairs {
+        if (t + 1) < cs.mask_start { -> }
+        h_base := t * dim
+        for i in 0:dim { ctx.h_row[i] = cs.h_cache[h_base + i] }
+        b_base := t * vocab
+        for i in 0:vocab { ctx.lrow[i] = cs.b_cache[b_base + i] }
+        tensor.lora_add_f32($&ctx.lrow, &ctx.h_row, &ctx.a_mat, &ctx.b_mat, vocab, dim, ctx.rank, f32(ctx.scale))
+        target := cs.tokens[t + 1]
+        _ := tensor.cross_entropy_grad_f32($&ctx.dlogits, &ctx.lrow, target, vocab)
+        for v in 0:vocab {
+            // cross_entropy_grad gives p(v) - ind(v==target); negate to get d(logp)/d(z) = ind - p
+            ctx.dlogits[v] = f32(-f64(ctx.dlogits[v]) * weight)
+        }
+        tensor.lora_backward_f32($&ctx.empty_dx, $&ctx.d_a, $&ctx.d_b, &ctx.dlogits, &ctx.h_row, &ctx.a_mat, &ctx.b_mat, vocab, dim, ctx.rank, ctx.scale)
+    }
+}
+
+fn eval_policy_logp(cs &CachedSample, ctx $&LoraTrainCtx) f64 {
+    dim := ctx.dim
+    vocab := ctx.vocab
+    $tot := 0.0
+    for t in 0:cs.n_pairs {
+        if (t + 1) < cs.mask_start { -> }
+        h_base := t * dim
+        for i in 0:dim { ctx.h_row[i] = cs.h_cache[h_base + i] }
+        b_base := t * vocab
+        for i in 0:vocab { ctx.lrow[i] = cs.b_cache[b_base + i] }
+        tensor.lora_add_f32($&ctx.lrow, &ctx.h_row, &ctx.a_mat, &ctx.b_mat, vocab, dim, ctx.rank, f32(ctx.scale))
+        tot += engine.seq_sum_logp(&ctx.lrow, vocab, cs.tokens[t + 1])
+    }
+    << tot
+}

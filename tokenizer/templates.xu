@@ -1,0 +1,443 @@
+@tokenizer
+
+#common
+#encoding/json
+#errors
+#mcore
+
+pub fn detect_chat_template_kind(cfg &mcore.ModelConfig, vocab_map &map[string]int) int {
+    tmpl := cfg.chat_template + ""
+    m_llama3 := "<|start_header_id|>"
+    m_chatml := "<|im_start|>"
+    m_gemma4 := "<|turn>"
+    m_gemma := "<start_of_turn>"
+    m_mistral := "[INST]"
+    if common.find_substr(&tmpl, &m_llama3) >= 0 ||
+       (vocab_map.get_or("<|start_header_id|>", -1) >= 0 && vocab_map.get_or("<|eot_id|>", -1) >= 0) {
+        << mcore.TEMPLATE_LLAMA3
+    }
+    if common.find_substr(&tmpl, &m_chatml) >= 0 ||
+       (vocab_map.get_or("<|im_start|>", -1) >= 0 && vocab_map.get_or("<|im_end|>", -1) >= 0) {
+        << mcore.TEMPLATE_CHATML
+    }
+    if common.find_substr(&tmpl, &m_gemma4) >= 0 ||
+       (vocab_map.get_or("<|turn>", -1) >= 0 && vocab_map.get_or("<turn|>", -1) >= 0) {
+        << mcore.TEMPLATE_GEMMA4
+    }
+    if common.find_substr(&tmpl, &m_gemma) >= 0 ||
+       (vocab_map.get_or("<start_of_turn>", -1) >= 0 && vocab_map.get_or("<end_of_turn>", -1) >= 0) {
+        << mcore.TEMPLATE_GEMMA
+    }
+    if common.find_substr(&tmpl, &m_mistral) >= 0 ||
+       (vocab_map.get_or("[INST]", -1) >= 0 && vocab_map.get_or("[/INST]", -1) >= 0) {
+        << mcore.TEMPLATE_MISTRAL
+    }
+    << mcore.TEMPLATE_RAW
+}
+
+pub fn template_name(tmpl_kind int) string {
+    if tmpl_kind == mcore.TEMPLATE_CHATML { << "chatml" }
+    if tmpl_kind == mcore.TEMPLATE_LLAMA3 { << "llama3" }
+    if tmpl_kind == mcore.TEMPLATE_GEMMA4 { << "gemma4" }
+    if tmpl_kind == mcore.TEMPLATE_GEMMA { << "gemma" }
+    if tmpl_kind == mcore.TEMPLATE_MISTRAL { << "mistral" }
+    << "raw"
+}
+
+pub fn template_stop_strings(tmpl_kind int) []string {
+    if tmpl_kind == mcore.TEMPLATE_CHATML { << ["<|im_end|>"] }
+    if tmpl_kind == mcore.TEMPLATE_LLAMA3 { << ["<|eot_id|>"] }
+    if tmpl_kind == mcore.TEMPLATE_GEMMA4 { << ["<turn|>"] }
+    if tmpl_kind == mcore.TEMPLATE_GEMMA { << ["<end_of_turn>"] }
+    if tmpl_kind == mcore.TEMPLATE_MISTRAL { << ["</s>"] }
+    << []string{}
+}
+
+pub fn resp_gen_trigger(tmpl_kind int) string {
+    if tmpl_kind == mcore.TEMPLATE_CHATML { << "<|im_start|>assistant\n" }
+    if tmpl_kind == mcore.TEMPLATE_LLAMA3 { << "<|start_header_id|>assistant<|end_header_id|>\n\n" }
+    if tmpl_kind == mcore.TEMPLATE_GEMMA4 { << "<|turn>model\n" }
+    if tmpl_kind == mcore.TEMPLATE_GEMMA { << "<start_of_turn>model\n" }
+    << ""
+}
+
+pub fn resp_turn_end(tmpl_kind int) string {
+    if tmpl_kind == mcore.TEMPLATE_CHATML { << "<|im_end|>\n" }
+    if tmpl_kind == mcore.TEMPLATE_LLAMA3 { << "<|eot_id|>" }
+    if tmpl_kind == mcore.TEMPLATE_GEMMA4 { << "<turn|>\n" }
+    if tmpl_kind == mcore.TEMPLATE_GEMMA { << "<end_of_turn>\n" }
+    if tmpl_kind == mcore.TEMPLATE_MISTRAL { << "</s>" }
+    << ""
+}
+
+pub fn append_resp_turn(out $&string, sys_buf $&string, tmpl_kind int, role &string, cstr &string) {
+    if tmpl_kind == mcore.TEMPLATE_CHATML {
+        if *role == "tool" {
+            *out = *out + "<|im_start|>user\n<tool_response>\n" + (*cstr) + "\n</tool_response><|im_end|>\n"
+        } else {
+            *out = *out + "<|im_start|>" + (*role) + "\n" + (*cstr) + "<|im_end|>\n"
+        }
+    } else if tmpl_kind == mcore.TEMPLATE_LLAMA3 {
+        $rlabel := (*role) + ""
+        if *role == "tool" { rlabel = "ipython" }
+        *out = *out + "<|start_header_id|>" + rlabel + "<|end_header_id|>\n\n" + (*cstr) + "<|eot_id|>"
+    } else if tmpl_kind == mcore.TEMPLATE_GEMMA4 {
+        $grole := (*role) + ""
+        if *role == "assistant" { grole = "model" }
+        else if *role == "tool" { grole = "user" }
+        *out = *out + "<|turn>" + grole + "\n" + (*cstr) + "<turn|>\n"
+    } else if tmpl_kind == mcore.TEMPLATE_GEMMA {
+        $grole := (*role) + ""
+        if *role == "assistant" { grole = "model" }
+        else if *role == "system" || *role == "tool" { grole = "user" }
+        *out = *out + "<start_of_turn>" + grole + "\n" + (*cstr) + "<end_of_turn>\n"
+    } else if tmpl_kind == mcore.TEMPLATE_MISTRAL {
+        if *role == "system" {
+            if sys_buf.len > 0 { *sys_buf = *sys_buf + "\n\n" + (*cstr) }
+            else { *sys_buf = (*cstr) + "" }
+        } else if *role == "tool" {
+            *out = *out + "[TOOL_RESULTS] " + (*cstr) + " [/TOOL_RESULTS]"
+        } else if *role == "user" {
+            $u := (*cstr) + ""
+            if sys_buf.len > 0 {
+                u = (*sys_buf) + "\n\n" + u
+                *sys_buf = ""
+            }
+            *out = *out + "[INST] " + u + " [/INST]"
+        } else {
+            *out = *out + " " + (*cstr) + "</s>"
+        }
+    } else {
+        if out.len > 0 { *out = *out + "\n" }
+        if *role == "tool" { *out = *out + "Tool result: " + (*cstr) }
+        else { *out = *out + (*cstr) }
+    }
+}
+
+pub fn format_turn_prompt(tmpl_kind int, system_prompt &string, roles &[]string, contents &[]string) string {
+    $out := ""
+    $sys_buf := ""
+    if tmpl_kind == mcore.TEMPLATE_LLAMA3 {
+        out = "<|begin_of_text|>"
+    }
+    if system_prompt.len > 0 {
+        srole := "system"
+        append_resp_turn($&out, $&sys_buf, tmpl_kind, &srole, system_prompt)
+    }
+    for i in 0:roles.len {
+        append_resp_turn($&out, $&sys_buf, tmpl_kind, &roles[i], &contents[i])
+    }
+    << out + resp_gen_trigger(tmpl_kind)
+}
+
+pub fn format_chat_messages(doc &json.Doc, msgs int, tmpl_kind int, tools_sys &string, out_images $&[]string) string {
+    $out := ""
+    $sys_buf := ""
+    $has_content := false
+    count := doc.count(msgs)
+    if tmpl_kind == mcore.TEMPLATE_LLAMA3 {
+        out = "<|begin_of_text|>"
+    }
+    if tools_sys.len > 0 {
+        if tmpl_kind == mcore.TEMPLATE_CHATML {
+            out = out + "<|im_start|>system\n" + (*tools_sys) + "<|im_end|>\n"
+        } else if tmpl_kind == mcore.TEMPLATE_LLAMA3 {
+            out = out + "<|start_header_id|>system<|end_header_id|>\n\n" + (*tools_sys) + "<|eot_id|>"
+        } else if tmpl_kind == mcore.TEMPLATE_GEMMA4 {
+            out = out + "<|turn>system\n" + (*tools_sys) + "<turn|>\n"
+        } else if tmpl_kind == mcore.TEMPLATE_GEMMA {
+            out = out + "<start_of_turn>user\n" + (*tools_sys) + "<end_of_turn>\n"
+        } else if tmpl_kind == mcore.TEMPLATE_MISTRAL {
+            sys_buf = (*tools_sys) + ""
+        } else {
+            out = (*tools_sys) + ""
+        }
+    }
+    for mi in 0:count {
+        mnode := doc.at(msgs, mi) >>>
+        if doc.is_dict(mnode) {
+            $role := "user"
+            if doc.has(mnode, "role") {
+                rnode := doc.get(mnode, "role") >>>
+                if doc.is_string(rnode) { role = doc.as_string(rnode) >>> }
+            }
+            $cstr := ""
+            if doc.has(mnode, "content") {
+                cnode := doc.get(mnode, "content") >>>
+                if doc.is_string(cnode) {
+                    cstr = doc.as_string(cnode) >>>
+                } else if doc.is_list(cnode) {
+                    parts_cnt := doc.count(cnode)
+                    for pi in 0:parts_cnt {
+                        pnode := doc.at(cnode, pi) >>>
+                        if doc.is_dict(pnode) {
+                            $ptype := common.doc_str_node_or(doc, common.doc_get_or(doc, pnode, "type", -1), "")
+                            if ptype == "image_url" || doc.has(pnode, "image_url") {
+                                iun := common.doc_get_or(doc, pnode, "image_url", -1)
+                                $iurl := ""
+                                if iun >= 0 {
+                                    if doc.is_string(iun) {
+                                        iurl = common.doc_str_node_or(doc, iun, "")
+                                    } else if doc.is_dict(iun) && doc.has(iun, "url") {
+                                        iurl = common.doc_str_node_or(doc, common.doc_get_or(doc, iun, "url", -1), "")
+                                    }
+                                }
+                                if iurl.len > 0 {
+                                    out_images.push(iurl)
+                                    has_content = true
+                                    cstr = cstr + "<image>"
+                                }
+                            } else if doc.has(pnode, "text") {
+                                ptn := doc.get(pnode, "text") >>>
+                                if doc.is_string(ptn) {
+                                    tpart := doc.as_string(ptn) >>>
+                                    cstr = cstr + tpart
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if role == "assistant" && doc.has(mnode, "tool_calls") {
+                tcnode := doc.get(mnode, "tool_calls") >>>
+                if doc.is_list(tcnode) {
+                    tcnt := doc.count(tcnode)
+                    for ti in 0:tcnt {
+                        titem := doc.at(tcnode, ti) >>>
+                        if !doc.is_dict(titem) { -> }
+                        $fobj := titem
+                        if doc.has(titem, "function") {
+                            fobj = common.doc_get_or(doc, titem, "function", titem)
+                        }
+                        if !doc.is_dict(fobj) || !doc.has(fobj, "name") { -> }
+                        fn_node := common.doc_get_or(doc, fobj, "name", -1)
+                        if fn_node < 0 || !doc.is_string(fn_node) { -> }
+                        fn_name := common.doc_str_node_or(doc, fn_node, "")
+                        $fn_args := "{}"
+                        if doc.has(fobj, "arguments") {
+                            an := common.doc_get_or(doc, fobj, "arguments", -1)
+                            if an >= 0 {
+                                if doc.is_string(an) { fn_args = common.doc_str_node_or(doc, an, "{}") }
+                                else { fn_args = common.doc_encode_or(doc, an, "{}") }
+                            }
+                        }
+                        if cstr.len > 0 { cstr = cstr + "\n" }
+                        cstr = cstr + "<tool_call>{\"name\":" + json.quote(&fn_name) + ",\"arguments\":" + json.quote(&fn_args) + "}</tool_call>"
+                    }
+                }
+            }
+            if cstr.len > 0 { has_content = true }
+            append_resp_turn($&out, $&sys_buf, tmpl_kind, &role, &cstr)
+        }
+    }
+    if !has_content || (out.len == 0 && sys_buf.len == 0) {
+        >> errors.new("messages content is empty")
+    }
+    out = out + resp_gen_trigger(tmpl_kind)
+    << out
+}
+
+pub fn extract_anth_text_blocks(doc &json.Doc, node int) string {
+    if doc.is_string(node) { << common.doc_str_node_or(doc, node, "") }
+    if !doc.is_list(node) { << "" }
+    $out := ""
+    cnt := doc.count(node)
+    for pi in 0:cnt {
+        pnode := doc.at(node, pi) >>> (_) { -> }
+        if doc.is_string(pnode) {
+            out = out + common.doc_str_node_or(doc, pnode, "")
+        } else if doc.is_dict(pnode) && doc.has(pnode, "text") {
+            out = out + common.doc_str_node_or(doc, common.doc_get_or(doc, pnode, "text", -1), "")
+        }
+    }
+    << out
+}
+
+pub fn format_anthropic_messages(doc &json.Doc, root int, msgs int, tmpl_kind int, tools_sys &string) string {
+    $sys_buf := ""
+    if doc.has(root, "system") {
+        snode := doc.get(root, "system") >>>
+        sys_buf = extract_anth_text_blocks(doc, snode)
+    }
+    if tools_sys.len > 0 {
+        if sys_buf.len > 0 { sys_buf = sys_buf + "\n\n" + (*tools_sys) }
+        else { sys_buf = (*tools_sys) + "" }
+    }
+    $out := ""
+    if tmpl_kind == mcore.TEMPLATE_LLAMA3 { out = "<|begin_of_text|>" }
+    if sys_buf.len > 0 && tmpl_kind != mcore.TEMPLATE_MISTRAL {
+        if tmpl_kind == mcore.TEMPLATE_CHATML {
+            out = out + "<|im_start|>system\n" + sys_buf + "<|im_end|>\n"
+        } else if tmpl_kind == mcore.TEMPLATE_LLAMA3 {
+            out = out + "<|start_header_id|>system<|end_header_id|>\n\n" + sys_buf + "<|eot_id|>"
+        } else if tmpl_kind == mcore.TEMPLATE_GEMMA4 {
+            out = out + "<|turn>system\n" + sys_buf + "<turn|>\n"
+        } else if tmpl_kind == mcore.TEMPLATE_GEMMA {
+            out = out + "<start_of_turn>user\n" + sys_buf + "<end_of_turn>\n"
+        } else {
+            out = sys_buf + ""
+        }
+        sys_buf = ""
+    }
+    $has_content := false
+    count := doc.count(msgs)
+    for mi in 0:count {
+        mnode := doc.at(msgs, mi) >>>
+        if !doc.is_dict(mnode) { -> }
+        $role := "user"
+        if doc.has(mnode, "role") {
+            rnode := doc.get(mnode, "role") >>>
+            if doc.is_string(rnode) { role = doc.as_string(rnode) >>> }
+        }
+        $eff_role := role
+        $cstr := ""
+        $has_tool_result := false
+        if doc.has(mnode, "content") {
+            cnode := doc.get(mnode, "content") >>>
+            if doc.is_string(cnode) {
+                cstr = doc.as_string(cnode) >>>
+            } else if doc.is_list(cnode) {
+                pcnt := doc.count(cnode)
+                for pi in 0:pcnt {
+                    pnode := doc.at(cnode, pi) >>>
+                    if !doc.is_dict(pnode) { -> }
+                    $ptype := "text"
+                    if doc.has(pnode, "type") {
+                        ptn := doc.get(pnode, "type") >>>
+                        if doc.is_string(ptn) { ptype = doc.as_string(ptn) >>> }
+                    }
+                    if ptype == "text" && doc.has(pnode, "text") {
+                        cstr = cstr + common.doc_str_node_or(doc, common.doc_get_or(doc, pnode, "text", -1), "")
+                    } else if ptype == "tool_use" {
+                        fn_name := common.doc_str_node_or(doc, common.doc_get_or(doc, pnode, "name", -1), "")
+                        $fn_args := "{}"
+                        if doc.has(pnode, "input") {
+                            fn_args = common.doc_encode_or(doc, common.doc_get_or(doc, pnode, "input", -1), "{}")
+                        }
+                        if cstr.len > 0 { cstr = cstr + "\n" }
+                        cstr = cstr + "<tool_call>{\"name\":" + json.quote(&fn_name) + ",\"arguments\":" + json.quote(&fn_args) + "}</tool_call>"
+                    } else if ptype == "tool_result" {
+                        has_tool_result = true
+                        eff_role = "tool"
+                        $tres := ""
+                        if doc.has(pnode, "content") {
+                            tres = extract_anth_text_blocks(doc, common.doc_get_or(doc, pnode, "content", -1))
+                        }
+                        if cstr.len > 0 { cstr = cstr + "\n" }
+                        cstr = cstr + tres
+                    }
+                }
+            }
+        }
+        if cstr.len > 0 || has_tool_result { has_content = true }
+        append_resp_turn($&out, $&sys_buf, tmpl_kind, &eff_role, &cstr)
+    }
+    if !has_content || (out.len == 0 && sys_buf.len == 0) {
+        >> errors.new("messages content is empty")
+    }
+    out = out + resp_gen_trigger(tmpl_kind)
+    << out
+}
+
+pub fn format_responses_messages(doc &json.Doc, root int, tmpl_kind int, tools_sys &string,
+                             prev_ctx &string, prefix_out $&string) string {
+    $out := ""
+    $sys_buf := ""
+    if prev_ctx.len > 0 {
+        out = (*prev_ctx) + ""
+    } else {
+        if doc.has(root, "instructions") {
+            in_n := doc.get(root, "instructions") >>>
+            if doc.is_string(in_n) {
+                sys_buf = doc.as_string(in_n) >>>
+            }
+        }
+        if tools_sys.len > 0 {
+            if sys_buf.len > 0 { sys_buf = sys_buf + "\n\n" + (*tools_sys) }
+            else { sys_buf = (*tools_sys) + "" }
+        }
+        if tmpl_kind == mcore.TEMPLATE_LLAMA3 { out = "<|begin_of_text|>" }
+        if sys_buf.len > 0 && tmpl_kind != mcore.TEMPLATE_MISTRAL {
+            srole := "system"
+            sys_copy := sys_buf + ""
+            append_resp_turn($&out, $&sys_buf, tmpl_kind, &srole, &sys_copy)
+            sys_buf = ""
+        }
+    }
+    if !doc.has(root, "input") { >> errors.new("missing input") }
+    inode := doc.get(root, "input") >>>
+    $has_content := prev_ctx.len > 0
+    if doc.is_string(inode) {
+        s := doc.as_string(inode) >>>
+        if s.len > 0 { has_content = true }
+        urole := "user"
+        append_resp_turn($&out, $&sys_buf, tmpl_kind, &urole, &s)
+    } else if doc.is_list(inode) {
+        cnt := doc.count(inode)
+        if cnt == 0 { >> errors.new("input array must be non-empty") }
+        for ii in 0:cnt {
+            item := doc.at(inode, ii) >>>
+            if doc.is_string(item) {
+                s := doc.as_string(item) >>>
+                if s.len > 0 { has_content = true }
+                urole := "user"
+                append_resp_turn($&out, $&sys_buf, tmpl_kind, &urole, &s)
+            } else if doc.is_dict(item) {
+                $itype := ""
+                if doc.has(item, "type") {
+                    tn := doc.get(item, "type") >>>
+                    if doc.is_string(tn) { itype = doc.as_string(tn) >>> }
+                }
+                if itype == "function_call" {
+                    fn_name := common.doc_str_node_or(doc, common.doc_get_or(doc, item, "name", -1), "")
+                    $fn_args := "{}"
+                    if doc.has(item, "arguments") {
+                        an := common.doc_get_or(doc, item, "arguments", -1)
+                        if an >= 0 {
+                            if doc.is_string(an) { fn_args = common.doc_str_node_or(doc, an, "{}") }
+                            else { fn_args = common.doc_encode_or(doc, an, "{}") }
+                        }
+                    }
+                    cstr := "<tool_call>{\"name\":" + json.quote(&fn_name) + ",\"arguments\":" + json.quote(&fn_args) + "}</tool_call>"
+                    has_content = true
+                    arole := "assistant"
+                    append_resp_turn($&out, $&sys_buf, tmpl_kind, &arole, &cstr)
+                } else if itype == "function_call_output" {
+                    $cstr := ""
+                    if doc.has(item, "output") {
+                        on := common.doc_get_or(doc, item, "output", -1)
+                        if on >= 0 {
+                            if doc.is_string(on) { cstr = common.doc_str_node_or(doc, on, "") }
+                            else { cstr = common.doc_encode_or(doc, on, "") }
+                        }
+                    }
+                    has_content = true
+                    trole := "tool"
+                    append_resp_turn($&out, $&sys_buf, tmpl_kind, &trole, &cstr)
+                } else {
+                    $role := "user"
+                    if doc.has(item, "role") {
+                        rn := doc.get(item, "role") >>>
+                        if doc.is_string(rn) { role = doc.as_string(rn) >>> }
+                    }
+                    $cstr := ""
+                    if doc.has(item, "content") {
+                        cn := doc.get(item, "content") >>>
+                        cstr = extract_anth_text_blocks(doc, cn)
+                    } else if doc.has(item, "text") {
+                        cstr = common.doc_str_node_or(doc, common.doc_get_or(doc, item, "text", -1), "")
+                    }
+                    if cstr.len > 0 { has_content = true }
+                    append_resp_turn($&out, $&sys_buf, tmpl_kind, &role, &cstr)
+                }
+            }
+        }
+    } else {
+        >> errors.new("input must be string or array")
+    }
+    if !has_content || (out.len == 0 && sys_buf.len == 0) {
+        >> errors.new("responses input is empty")
+    }
+    *prefix_out = out + ""
+    << out + resp_gen_trigger(tmpl_kind)
+}

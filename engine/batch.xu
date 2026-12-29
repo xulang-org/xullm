@@ -1,0 +1,511 @@
+@engine
+
+#common
+#ffi
+#errors
+#mcore
+#sampler
+#tensor
+#time
+#vision
+
+pub fn forward_prefill_batch(m &mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+                         sc $&mcore.InferScratch,
+                         slot int, tokens &[]int, pos_base int, use_q8_act bool, compute_logits bool, copy_logits bool) int {
+    if tokens.len <= 0 { << 0 }
+    cfg := &m.cfg
+    if m.metal.active && m.metal.n_gpu_layers == cfg.n_layers && m.metal.has_lm_head {
+        use_cpu_emb := !m.metal.has_embed
+        $chunk_lim := m.metal.batch_cap()
+        if chunk_lim <= 0 || chunk_lim > 256 { chunk_lim = 256 }
+        if use_cpu_emb && chunk_lim > mcore.PREFILL_CHUNK { chunk_lim = mcore.PREFILL_CHUNK }
+        $last_tok := 0
+        $off := 0
+        while off < tokens.len {
+            $count := tokens.len - off
+            if count > chunk_lim { count = chunk_lim }
+            is_last := off + count == tokens.len
+            if use_cpu_emb {
+                for t in 0:count {
+                    _ := load_embed_row(m, tokens[off + t], $&sc.x, t * cfg.dim) >>>
+                }
+            }
+            do_logits := is_last && compute_logits
+            copy_l := do_logits && copy_logits && sc.logits.len >= cfg.vocab_size
+            unsafe {
+                tok := m.metal.forward_prefill_chunk(slot, tokens, off, count, pos_base + off, do_logits, use_cpu_emb, ffi.f32_ptr(&sc.x), ffi.f32_mut_ptr($&sc.logits), copy_l) >>>
+                if do_logits { last_tok = tok }
+            }
+            off += count
+        }
+        << last_tok
+    }
+    $last_tok := 0
+    $off := 0
+    while off < tokens.len {
+        $count := tokens.len - off
+        if count > row_cache.len { count = row_cache.len }
+        is_last := off + count == tokens.len
+        for t in 0:count {
+            _ := load_embed_row(m, tokens[off + t], $&sc.x, t * cfg.dim) >>>
+            $row := prepare_forward_row(kv, slot, pos_base + off + t) >>>
+            row.token = tokens[off + t]
+            row_cache[t] = row
+        }
+        $final_count := 0
+        if is_last && compute_logits { final_count = 1 }
+        _ := forward_rows(m, kv, row_cache, count, count - 1, final_count, use_q8_act, false, $&sc.x, $&sc.xb, $&sc.xb2, $&sc.q, $&sc.k, $&sc.v, $&sc.hb, $&sc.hb2, $&sc.xq, $&sc.xs) >>>
+        if final_count > 0 {
+            last_tok = project_next_token(m, &sc.x, $&sc.xb, &sc.xb2, $&sc.xq, $&sc.xs, $&sc.logits, use_q8_act) >>>
+        }
+        off += count
+    }
+    << last_tok
+}
+
+pub fn forward_prefill_embeddings(m &mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+                              sc $&mcore.InferScratch,
+                              slot int, embeds &[]f32, n_tokens int, pos_base int, use_q8_act bool, compute_logits bool) int {
+    if n_tokens <= 0 { << 0 }
+    cfg := &m.cfg
+    dim := cfg.dim
+    $last_tok := 0
+    $off := 0
+    while off < n_tokens {
+        $count := n_tokens - off
+        if count > row_cache.len { count = row_cache.len }
+        is_last := off + count == n_tokens
+        for t in 0:count {
+            src_off := (off + t) * dim
+            dst_off := t * dim
+            for i in 0:dim { sc.x[dst_off + i] = embeds[src_off + i] }
+            row := prepare_forward_row(kv, slot, pos_base + off + t) >>>
+            row_cache[t] = row
+        }
+        $final_count := 0
+        if is_last && compute_logits { final_count = 1 }
+        _ := forward_rows(m, kv, row_cache, count, count - 1, final_count, use_q8_act, false, $&sc.x, $&sc.xb, $&sc.xb2, $&sc.q, $&sc.k, $&sc.v, $&sc.hb, $&sc.hb2, $&sc.xq, $&sc.xs) >>>
+        if final_count > 0 {
+            last_tok = project_next_token(m, &sc.x, $&sc.xb, &sc.xb2, $&sc.xq, $&sc.xs, $&sc.logits, use_q8_act) >>>
+        }
+        off += count
+    }
+    << last_tok
+}
+
+pub fn prefill_multimodal_segments(m &mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+                               sc $&mcore.InferScratch,
+                               slot int, text_chunks &[][]int, img_list &[][]f32,
+                               use_q8_act bool, compute_logits bool, copy_logits bool) int {
+    dim := m.cfg.dim
+    $n_markers := 0
+    if text_chunks.len > 1 { n_markers = text_chunks.len - 1 }
+    $prepend_imgs := img_list.len
+    if n_markers > 0 {
+        prepend_imgs = img_list.len - n_markers
+        if prepend_imgs < 0 { prepend_imgs = 0 }
+    }
+
+    // Build ordered execution plan: kind 0 = image idx, kind 1 = text chunk idx
+    $seg_kind := []int{}
+    $seg_idx := []int{}
+    for ii in 0:prepend_imgs {
+        if img_list[ii].len > 0 {
+            seg_kind.push(0)
+            seg_idx.push(ii)
+        }
+    }
+    $img_cursor := prepend_imgs
+    for ti in 0:text_chunks.len {
+        if text_chunks[ti].len > 0 {
+            seg_kind.push(1)
+            seg_idx.push(ti)
+        }
+        if ti + 1 < text_chunks.len && img_cursor < img_list.len {
+            if img_list[img_cursor].len > 0 {
+                seg_kind.push(0)
+                seg_idx.push(img_cursor)
+            }
+            img_cursor += 1
+        }
+    }
+
+    $pos := 0
+    $last_tok := 0
+    for si in 0:seg_kind.len {
+        is_last := (si + 1 == seg_kind.len) && compute_logits
+        idx := seg_idx[si]
+        if seg_kind[si] == 0 {
+            emb := &img_list[idx]
+            nt := emb.len / dim
+            t_emb := forward_prefill_embeddings(m, kv, row_cache, sc, slot, emb, nt, pos, use_q8_act, is_last) >>>
+            last_tok = t_emb
+            pos += nt
+        } else {
+            chk := &text_chunks[idx]
+            t_txt := forward_prefill_batch(m, kv, row_cache, sc, slot, chk, pos, use_q8_act, is_last, copy_logits) >>>
+            last_tok = t_txt
+            pos += chk.len
+        }
+    }
+    << last_tok
+}
+
+pub fn run_single_request(m &mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+                      sc $&mcore.InferScratch,
+                      prompt &[]int, max_gen int, use_q8_act bool) mcore.ClientResult {
+    $tokens := []int{}
+    $lbits := []int{}
+    if prompt.len <= 0 || max_gen <= 0 {
+        << mcore.ClientResult{req_id: 0, tokens: tokens, logit_bits: lbits}
+    }
+    gpu_full := m.metal.active && m.metal.n_gpu_layers == m.cfg.n_layers && m.metal.has_lm_head
+    copy_l := !gpu_full
+    first_tok := forward_prefill_batch(m, kv, row_cache, sc, 0, prompt, 0, use_q8_act, true, copy_l) >>> (err) {
+        mcore.kv_free_slot(kv, 0)
+        >> err
+    }
+    tokens.push(first_tok)
+    if gpu_full { lbits.push(m.metal.last_argmax_logit_bits()) }
+    else { lbits.push(common.bits(sc.logits[first_tok])) }
+    $cur_tok := first_tok
+    $pos := prompt.len
+    for _ in 1:max_gen {
+        next_tok := forward_token(m, kv, sc, 0, cur_tok, pos, use_q8_act, copy_l) >>> (err) {
+            mcore.kv_free_slot(kv, 0)
+            >> err
+        }
+        pos += 1
+        tokens.push(next_tok)
+        if gpu_full { lbits.push(m.metal.last_argmax_logit_bits()) }
+        else { lbits.push(common.bits(sc.logits[next_tok])) }
+        cur_tok = next_tok
+    }
+    mcore.kv_free_slot(kv, 0)
+    << mcore.ClientResult{req_id: 0, tokens: tokens, logit_bits: lbits}
+}
+
+pub fn client_worker(req_id int, prompt []int, max_gen int, gate chan int, need_gate bool,
+                 req_ch chan mcore.InferRequest, done_ch chan mcore.ClientResult) {
+    if need_gate {
+        _ := <-gate
+    }
+    out_ch := chan mcore.TokenChunk{cap: 64}
+    req_ch <- mcore.InferRequest{req_id: req_id, prompt: ~prompt, max_gen: max_gen, out_ch: out_ch}
+    $tokens := []int{}
+    $lbits := []int{}
+    while true {
+        chunk := <-out_ch
+        tokens.push(chunk.token)
+        lbits.push(chunk.top_logit_bits)
+        if chunk.done { <- }
+    }
+    done_ch <- mcore.ClientResult{req_id: req_id, tokens: tokens, logit_bits: lbits}
+}
+
+pub fn forward_decode_batch(m &mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+                        inputs &[]mcore.DecodeInput, count int, predictions $&[]mcore.DecodePrediction,
+                        sc $&mcore.InferScratch, copy_logits bool) bool {
+    dim := m.cfg.dim
+    vocab := m.cfg.vocab_size
+    if m.metal.active && m.metal.n_gpu_layers == m.cfg.n_layers && m.metal.has_lm_head && count > 0 && count <= m.metal.kv_slots() && count <= 64 {
+        use_cpu_emb := !m.metal.has_embed
+        $toks := []int{}
+        $rpos := []int{}
+        $rslot := []int{}
+        $out_toks := []int{}
+        $out_lbits := []int{}
+        toks.reserve(count)
+        rpos.reserve(count)
+        rslot.reserve(count)
+        for t in 0:count {
+            inp := &inputs[t]
+            toks.push(inp.token)
+            rpos.push(inp.pos)
+            rslot.push(inp.slot)
+            out_toks.push(0)
+            out_lbits.push(0)
+            if use_cpu_emb {
+                _ := load_embed_row(m, inp.token, $&sc.x, t * dim) >>>
+            }
+        }
+        copy_l := copy_logits && sc.logits.len >= count * vocab
+        unsafe {
+            _ := m.metal.forward_decode_batch(&toks, &rpos, &rslot, count, use_cpu_emb, ffi.f32_ptr(&sc.x), ffi.f32_mut_ptr($&sc.logits), copy_l, $&out_toks, $&out_lbits) >>>
+        }
+        for t in 0:count {
+            predictions[inputs[t].slot] = mcore.DecodePrediction{token: out_toks[t], logit_bits: out_lbits[t]}
+        }
+        << true
+    }
+    batch_head := m.lm_head_q8 && m.lm_head_p4 && sc.logits.len >= count * vocab
+    for t in 0:count {
+        input := &inputs[t]
+        _ := load_embed_row(m, input.token, $&sc.x, t * dim) >>>
+        $row := prepare_forward_row(kv, input.slot, input.pos) >>>
+        row.token = input.token
+        row_cache[t] = row
+    }
+    _ := forward_rows(m, kv, row_cache, count, 0, count, true, true, $&sc.x, $&sc.xb, $&sc.xb2, $&sc.q, $&sc.k, $&sc.v, $&sc.hb, $&sc.hb2, $&sc.xq, $&sc.xs) >>>
+    if batch_head {
+        for t in 0:count {
+            if t > 0 {
+                offset := t * dim
+                for i in 0:dim {
+                    sc.x[i] = sc.x[offset + i]
+                    sc.xb2[i] = sc.xb2[offset + i]
+                }
+            }
+            rmsnorm_add_fused(dim, &sc.x, &sc.xb2, &m.final_norm, $&sc.xb, m.cfg.rms_eps)
+            base := t * dim
+            for i in 0:dim { sc.q[base + i] = sc.xb[i] }
+        }
+        quantize_q8_0(&sc.q, $&sc.xq, $&sc.xs, count * dim)
+        matmat_q8_0_p4k4_q8_0($&sc.logits, &m.q8_p4k4_qs, &m.q8_p4k4_scales, m.lm_head_off, &sc.xq, &sc.xs, count, vocab, dim)
+        for t in 0:count {
+            base := t * vocab
+            if m.lora.active { apply_lora_rows($&sc.logits, &sc.q, t * dim, base, 1, vocab, dim, &m.lora.lm_head) }
+            sampler.apply_logit_softcap($&sc.logits, base, vocab, m.cfg.logit_softcap)
+            token := sampler.argmax_at(&sc.logits, base, vocab)
+            predictions[inputs[t].slot] = mcore.DecodePrediction{token: token, logit_bits: common.bits(sc.logits[base + token])}
+        }
+    } else if count > 1 && sc.logits.len >= count * vocab && sc.q.len >= 2 * dim {
+        for i in 0:dim {
+            sc.q[i] = sc.x[i]
+            sc.q[dim + i] = sc.xb2[i]
+        }
+        $rev := count - 1
+        while rev >= 1 {
+            offset := rev * dim
+            for i in 0:dim {
+                sc.x[i] = sc.x[offset + i]
+                sc.xb2[i] = sc.xb2[offset + i]
+            }
+            token := project_next_token(m, &sc.x, $&sc.xb, &sc.xb2, $&sc.xq, $&sc.xs, $&sc.logits, true) >>>
+            base := rev * vocab
+            for i in 0:vocab { sc.logits[base + i] = sc.logits[i] }
+            predictions[inputs[rev].slot] = mcore.DecodePrediction{token: token, logit_bits: common.bits(sc.logits[base + token])}
+            rev -= 1
+        }
+        for i in 0:dim {
+            sc.x[i] = sc.q[i]
+            sc.xb2[i] = sc.q[dim + i]
+        }
+        token0 := project_next_token(m, &sc.x, $&sc.xb, &sc.xb2, $&sc.xq, $&sc.xs, $&sc.logits, true) >>>
+        predictions[inputs[0].slot] = mcore.DecodePrediction{token: token0, logit_bits: common.bits(sc.logits[token0])}
+    } else {
+        for t in 0:count {
+            if t > 0 {
+                offset := t * dim
+                for i in 0:dim {
+                    sc.x[i] = sc.x[offset + i]
+                    sc.xb2[i] = sc.xb2[offset + i]
+                }
+            }
+            token := project_next_token(m, &sc.x, $&sc.xb, &sc.xb2, $&sc.xq, $&sc.xs, $&sc.logits, true) >>>
+            predictions[inputs[t].slot] = mcore.DecodePrediction{token: token, logit_bits: common.bits(sc.logits[token])}
+        }
+    }
+    << true
+}
+
+pub fn run_continuous_batch(m &mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+                        sc $&mcore.InferScratch,
+                        prompts &[][]int, gens &[]int, use_q8_act bool) []mcore.ClientResult {
+    total_reqs := prompts.len
+    active_limit := kv.max_slots
+    gpu_batch := m.metal.active && m.metal.n_gpu_layers == m.cfg.n_layers && m.metal.has_lm_head
+    batch_decode := (xu_target_arch() == mcore.ARCH_ARM64 && m.layers_p4 && use_q8_act) || gpu_batch
+    req_ch := chan mcore.InferRequest{cap: 16}
+    done_ch := chan mcore.ClientResult{cap: 16}
+    gate2 := chan int{cap: 1}
+    gate3 := chan int{cap: 1}
+
+    for r in 0:total_reqs {
+        $p := []int{}
+        for t in 0:prompts[r].len { p.push(prompts[r][t]) }
+        if r == 2 {
+            xu client_worker(r, ~p, gens[r], gate2, true, req_ch, done_ch)
+        } else if r == 3 {
+            xu client_worker(r, ~p, gens[r], gate3, true, req_ch, done_ch)
+        } else {
+            xu client_worker(r, ~p, gens[r], gate2, false, req_ch, done_ch)
+        }
+    }
+
+    $slot_active := []bool{}
+    $slot_req_id := []int{}
+    $slot_pos := []int{}
+    $slot_gen := []int{}
+    $slot_max_gen := []int{}
+    $slot_cur_tok := []int{}
+    $slot_prompts := [][]int{}
+    $slot_outs := []chan mcore.TokenChunk{}
+    dummy_ch := chan mcore.TokenChunk{cap: 1}
+    $decode_inputs := []mcore.DecodeInput{}
+    $predictions := []mcore.DecodePrediction{}
+    for _ in 0:active_limit {
+        slot_active.push(false)
+        slot_req_id.push(-1)
+        slot_pos.push(0)
+        slot_gen.push(0)
+        slot_max_gen.push(0)
+        slot_cur_tok.push(0)
+        slot_prompts.push([]int{})
+        slot_outs.push(dummy_ch)
+        decode_inputs.push(mcore.DecodeInput{slot: 0, token: 0, pos: 0})
+        predictions.push(mcore.DecodePrediction{token: 0, logit_bits: 0})
+    }
+
+    $admitted := 0
+    $completed := 0
+    $ticks := 0
+    $active_count := 0
+    $released_gate2 := false
+    $released_gate3 := false
+
+    while completed < total_reqs {
+        // Let clients submit requests and receive tokens between forward steps.
+        time.sleep(0)
+        while admitted < total_reqs && active_count < active_limit {
+            $got := false
+            if active_count == 0 {
+                req := <-req_ch
+                got = true
+                for s in 0:active_limit {
+                    if !slot_active[s] {
+                        slot_active[s] = true
+                        slot_req_id[s] = req.req_id
+                        slot_pos[s] = 0
+                        slot_gen[s] = 0
+                        slot_max_gen[s] = req.max_gen
+                        slot_cur_tok[s] = req.prompt[0]
+                        slot_prompts[s] = ~req.prompt
+                        slot_outs[s] = req.out_ch
+                        active_count += 1
+                        admitted += 1
+                        <-
+                    }
+                }
+            } else {
+                select {
+                    req := <-req_ch {
+                        got = true
+                        for s in 0:active_limit {
+                            if !slot_active[s] {
+                                slot_active[s] = true
+                                slot_req_id[s] = req.req_id
+                                slot_pos[s] = 0
+                                slot_gen[s] = 0
+                                slot_max_gen[s] = req.max_gen
+                                slot_cur_tok[s] = req.prompt[0]
+                                slot_prompts[s] = ~req.prompt
+                                slot_outs[s] = req.out_ch
+                                active_count += 1
+                                admitted += 1
+                                <-
+                            }
+                        }
+                    }
+                    else {
+                        got = false
+                    }
+                }
+            }
+            if !got { <- }
+        }
+
+        $decode_count := 0
+        if batch_decode {
+            for s in 0:active_limit {
+                if slot_active[s] && slot_pos[s] > 0 {
+                    decode_inputs[decode_count] = mcore.DecodeInput{slot: s, token: slot_cur_tok[s], pos: slot_pos[s]}
+                    decode_count += 1
+                }
+            }
+        }
+        use_decode_batch := decode_count > 1
+        copy_l := !gpu_batch
+        if use_decode_batch {
+            _ := forward_decode_batch(m, kv, row_cache, &decode_inputs, decode_count, $&predictions, sc, copy_l) >>> (err) {
+                for fs in 0:active_limit { mcore.kv_free_slot(kv, fs) }
+                >> err
+            }
+        }
+
+        for s in 0:active_limit {
+            if !slot_active[s] { -> }
+            pos := slot_pos[s]
+            plen := slot_prompts[s].len
+            $token := 0
+            $logit_bits := 0
+            if pos == 0 {
+                tok := forward_prefill_batch(m, kv, row_cache, sc, s, &slot_prompts[s], 0, use_q8_act, true, copy_l) >>> (err) {
+                    for fs in 0:active_limit { mcore.kv_free_slot(kv, fs) }
+                    >> err
+                }
+                token = tok
+                slot_pos[s] = plen
+                if gpu_batch { logit_bits = m.metal.last_argmax_logit_bits() }
+                else { logit_bits = common.bits(sc.logits[token]) }
+            } else if use_decode_batch {
+                token = predictions[s].token
+                logit_bits = predictions[s].logit_bits
+                slot_pos[s] = pos + 1
+            } else {
+                tok := forward_token(m, kv, sc, s, slot_cur_tok[s], pos, use_q8_act, copy_l) >>> (err) {
+                    for fs in 0:active_limit { mcore.kv_free_slot(kv, fs) }
+                    >> err
+                }
+                token = tok
+                slot_pos[s] = pos + 1
+                if gpu_batch { logit_bits = m.metal.last_argmax_logit_bits() }
+                else { logit_bits = common.bits(sc.logits[token]) }
+            }
+
+            step_idx := slot_gen[s]
+            slot_gen[s] = step_idx + 1
+            is_done := slot_gen[s] >= slot_max_gen[s]
+            ch := slot_outs[s]
+            ch <- mcore.TokenChunk{req_id: slot_req_id[s], step: step_idx, token: token, top_logit_bits: logit_bits, done: is_done}
+            if is_done {
+                mcore.kv_free_slot(kv, s)
+                slot_active[s] = false
+                active_count -= 1
+                completed += 1
+            } else {
+                slot_cur_tok[s] = token
+            }
+        }
+
+        ticks += 1
+        if total_reqs > 2 && !released_gate2 && (ticks >= 2 || active_count == 0) {
+            released_gate2 = true
+            gate2 <- 1
+        }
+        if total_reqs > 3 && !released_gate3 && (ticks >= 4 || active_count == 0) {
+            released_gate3 = true
+            gate3 <- 1
+        }
+    }
+
+    $results := []mcore.ClientResult{}
+    for _ in 0:total_reqs {
+        results.push(mcore.ClientResult{req_id: -1, tokens: []int{}, logit_bits: []int{}})
+    }
+    for _ in 0:total_reqs {
+        res := <-done_ch
+        id := res.req_id
+        results[id] = ~res
+    }
+    << results
+}
+
+pub fn format_result(prefix string, r &mcore.ClientResult) string {
+    $s := prefix + ":" + str(r.req_id) + ":"
+    for i in 0:r.tokens.len {
+        if i > 0 { s = s + "," }
+        s = s + str(r.tokens[i]) + "@" + str(r.logit_bits[i])
+    }
+    << s
+}

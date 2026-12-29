@@ -1,0 +1,99 @@
+@common
+
+#errors
+#math
+
+pub fn bits(v f32) int {
+    << math.float32_bits(f64(v))
+}
+
+pub fn from_bits(b int) f32 {
+    << f32(math.float32_from_bits(b))
+}
+
+pub fn alloc_zeros(n int) []f32 {
+    $v := []f32{}
+    if n > 0 { v.resize_zero(n) }
+    << v
+}
+
+pub fn alloc_i8_zeros(n int) []i8 {
+    $v := []i8{}
+    if n > 0 { v.resize_zero(n) }
+    << v
+}
+
+pub fn alloc_ints(n int, val int) []int {
+    $v := []int{}
+    if n > 0 { v.reserve(n) }
+    for _ in 0:n { v.push(val) }
+    << v
+}
+
+pub fn fast_exp_neg(x f64) f64 {
+    if x <= -708.0 { << 0.0 }
+    if x >= 0.0 { << 1.0 }
+    n := int(x * 1.4426950408889634 - 0.5)
+    nf := f64(n)
+    ln2_hi := math.float64_from_bits(0x3FE62E42FEFA39EF)
+    ln2_lo := math.float64_from_bits(0x3C7ABC9E3B39803F)
+    r := x - nf * ln2_hi - nf * ln2_lo
+    $p := 1.0 / 3628800.0
+    p = p * r + 1.0 / 362880.0
+    p = p * r + 1.0 / 40320.0
+    p = p * r + 1.0 / 5040.0
+    p = p * r + 1.0 / 720.0
+    p = p * r + 1.0 / 120.0
+    p = p * r + 1.0 / 24.0
+    p = p * r + 1.0 / 6.0
+    p = p * r + 0.5
+    p = p * r + 1.0
+    p = p * r + 1.0
+    << p * math.float64_from_bits((n + 1023) << 52)
+}
+
+pub fn read_u16_le(buf &string, off int) int {
+    << buf[off] | (buf[off + 1] << 8)
+}
+
+pub fn read_u32_le(buf &string, off int) int {
+    << buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)
+}
+
+pub fn read_u64_le(buf &string, off int) int {
+    $v := 0
+    for i in 0:8 {
+        v = v | (buf[off + i] << (i * 8))
+    }
+    << v
+}
+
+pub fn push_u16_le(buf $&string, val int) {
+    buf.push_str(string_from_byte(val & 255))
+    buf.push_str(string_from_byte((val >> 8) & 255))
+}
+
+pub fn push_u32_le(buf $&string, val int) {
+    buf.push_str(string_from_byte(val & 255))
+    buf.push_str(string_from_byte((val >> 8) & 255))
+    buf.push_str(string_from_byte((val >> 16) & 255))
+    buf.push_str(string_from_byte((val >> 24) & 255))
+}
+
+pub fn push_u64_le(buf $&string, val int) {
+    for i in 0:8 {
+        buf.push_str(string_from_byte((val >> (i * 8)) & 255))
+    }
+}
+
+pub fn push_f32_array_le(buf $&string, arr &[]f32) {
+    for i in 0:arr.len {
+        push_u32_le(buf, bits(arr[i]))
+    }
+}
+
+pub fn checked_size_product(a int, b int) int {
+    if a < 0 || b < 0 { >> errors.new("negative tensor size") }
+    if b > 0 && a > 9223372036854775807 / b { >> errors.new("tensor storage size overflow") }
+    << a * b
+}

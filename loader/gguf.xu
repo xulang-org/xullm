@@ -1,0 +1,1363 @@
+@loader
+
+#common
+#engine
+#errors
+#ffi
+#math
+#mcore
+#mt
+#os
+#tensor
+#tokenizer
+
+fn find_gguf_tensor(tensors &[]mcore.GgufTensorInfo, name string) int {
+    for i in 0:tensors.len {
+        if tensors[i].name == name { << i }
+    }
+    << -1
+}
+
+fn gguf_stream_f32_into(f &os.File, gm &mcore.GgufMap, data_base int, info &mcore.GgufTensorInfo, expected int, out $&[]f32) int {
+    if info.n_elems != expected || expected < 0 {
+        >> errors.new("gguf tensor length mismatch for " + info.name)
+    }
+    start := engine.gguf_tensor_start(data_base, info) >>>
+    if ffi.is_null(gm.ptr) {
+        _ := f.seek(start, os.SEEK_SET) >>>
+    }
+    if info.gtype == common.GGML_TYPE_Q4_0 || info.gtype == common.GGML_TYPE_Q4_1 || info.gtype == common.GGML_TYPE_Q5_0 ||
+       info.gtype == common.GGML_TYPE_Q5_1 || info.gtype == common.GGML_TYPE_Q8_0 {
+        if expected % tensor.GGML_BLOCK_VALUES != 0 {
+            >> errors.new("gguf length not a multiple of the quantization block: " + info.name)
+        }
+        blocks := expected / tensor.GGML_BLOCK_VALUES
+        if info.gtype == common.GGML_TYPE_Q4_0 {
+            length := common.checked_size_product(blocks, tensor.Q4_0_BYTES) >>>
+            chunk := engine.gguf_read_slice_or_file(f, gm, start, length) >>>
+            for i in 0:blocks {
+                block := tensor.read_q4_0(&chunk, i * tensor.Q4_0_BYTES) >>>
+                block.append_f32(out)
+            }
+        } else if info.gtype == common.GGML_TYPE_Q4_1 {
+            length := common.checked_size_product(blocks, tensor.Q4_1_BYTES) >>>
+            chunk := engine.gguf_read_slice_or_file(f, gm, start, length) >>>
+            for i in 0:blocks {
+                block := tensor.read_q4_1(&chunk, i * tensor.Q4_1_BYTES) >>>
+                block.append_f32(out)
+            }
+        } else if info.gtype == common.GGML_TYPE_Q5_0 {
+            length := common.checked_size_product(blocks, tensor.Q5_0_BYTES) >>>
+            chunk := engine.gguf_read_slice_or_file(f, gm, start, length) >>>
+            for i in 0:blocks {
+                block := tensor.read_q5_0(&chunk, i * tensor.Q5_0_BYTES) >>>
+                block.append_f32(out)
+            }
+        } else if info.gtype == common.GGML_TYPE_Q5_1 {
+            length := common.checked_size_product(blocks, tensor.Q5_1_BYTES) >>>
+            chunk := engine.gguf_read_slice_or_file(f, gm, start, length) >>>
+            for i in 0:blocks {
+                block := tensor.read_q5_1(&chunk, i * tensor.Q5_1_BYTES) >>>
+                block.append_f32(out)
+            }
+        } else {
+            length := common.checked_size_product(blocks, tensor.Q8_0_BYTES) >>>
+            chunk := engine.gguf_read_slice_or_file(f, gm, start, length) >>>
+            for i in 0:blocks {
+                block := tensor.read_q8_0(&chunk, i * tensor.Q8_0_BYTES) >>>
+                block.append_f32(out)
+            }
+        }
+        << 0
+    } else if info.gtype == common.GGML_TYPE_Q2_K || info.gtype == common.GGML_TYPE_Q3_K ||
+              info.gtype == common.GGML_TYPE_Q4_K || info.gtype == common.GGML_TYPE_Q5_K || info.gtype == common.GGML_TYPE_Q6_K ||
+              info.gtype == common.GGML_TYPE_IQ3_S {
+        if expected % tensor.QK_K != 0 {
+            >> errors.new("gguf length not a multiple of K-quant super-block: " + info.name)
+        }
+        blocks := expected / tensor.QK_K
+        if info.gtype == common.GGML_TYPE_IQ3_S {
+            length := common.checked_size_product(blocks, mt.IQ3_S_BYTES) >>>
+            chunk := engine.gguf_read_slice_or_file(f, gm, start, length) >>>
+            off := out.len
+            out.resize_zero(off + expected)
+            if blocks > 0 {
+                unsafe {
+                    gp := ffi.calloc(512 * 4)
+                    mt.fill_iq3s_grid(gp)
+                    cp := ffi.str_ptr(&chunk)
+                    op := ffi.f32_mut_ptr(out)
+                    for b in 0:blocks {
+                        mt.dequant_iq3_s_block_raw(ffi.offset(cp, b * mt.IQ3_S_BYTES), gp, ffi.offset(op, (off + b * tensor.QK_K) * 4))
+                    }
+                    ffi.free(gp)
+                }
+            }
+            << 0
+        }
+        if info.gtype == common.GGML_TYPE_Q2_K {
+            length := common.checked_size_product(blocks, tensor.Q2_K_BYTES) >>>
+            chunk := engine.gguf_read_slice_or_file(f, gm, start, length) >>>
+            for i in 0:blocks {
+                block := tensor.read_q2_k(&chunk, i * tensor.Q2_K_BYTES) >>>
+                block.append_f32(out)
+            }
+        } else if info.gtype == common.GGML_TYPE_Q3_K {
+            length := common.checked_size_product(blocks, tensor.Q3_K_BYTES) >>>
+            chunk := engine.gguf_read_slice_or_file(f, gm, start, length) >>>
+            for i in 0:blocks {
+                block := tensor.read_q3_k(&chunk, i * tensor.Q3_K_BYTES) >>>
+                block.append_f32(out)
+            }
+        } else if info.gtype == common.GGML_TYPE_Q4_K {
+            length := common.checked_size_product(blocks, tensor.Q4_K_BYTES) >>>
+            chunk := engine.gguf_read_slice_or_file(f, gm, start, length) >>>
+            for i in 0:blocks {
+                block := tensor.read_q4_k(&chunk, i * tensor.Q4_K_BYTES) >>>
+                block.append_f32(out)
+            }
+        } else if info.gtype == common.GGML_TYPE_Q5_K {
+            length := common.checked_size_product(blocks, tensor.Q5_K_BYTES) >>>
+            chunk := engine.gguf_read_slice_or_file(f, gm, start, length) >>>
+            for i in 0:blocks {
+                block := tensor.read_q5_k(&chunk, i * tensor.Q5_K_BYTES) >>>
+                block.append_f32(out)
+            }
+        } else {
+            length := common.checked_size_product(blocks, tensor.Q6_K_BYTES) >>>
+            chunk := engine.gguf_read_slice_or_file(f, gm, start, length) >>>
+            for i in 0:blocks {
+                block := tensor.read_q6_k(&chunk, i * tensor.Q6_K_BYTES) >>>
+                block.append_f32(out)
+            }
+        }
+        << 0
+    }
+
+    dtype := engine.gguf_dense_dtype(info.gtype) >>>
+    length := common.checked_size_product(expected, dtype.element_bytes()) >>>
+    if dtype.is_f32() && !ffi.is_null(gm.ptr) {
+        if start < 0 || start > gm.len || length > gm.len - start {
+            >> errors.new("mapped gguf f32 slice out of range for " + info.name)
+        }
+        off := out.len
+        out.resize_zero(off + expected)
+        if expected > 0 {
+            unsafe { ffi.memcpy(ffi.offset(ffi.f32_mut_ptr(out), off * 4), ffi.offset(gm.ptr, start), length) }
+        }
+        << 0
+    }
+    chunk := engine.gguf_read_slice_or_file(f, gm, start, length) >>>
+    if dtype.is_f32() {
+        append_f32_segment(&chunk, 0, expected, out)
+        << 0
+    }
+    shape := [expected]
+    view := tensor.contiguous_view(dtype, &shape, 0, chunk.len) >>>
+    _ := view.append_f32(&chunk, out) >>>
+    << 0
+}
+
+fn gguf_stream_f32_slice(f &os.File, gm &mcore.GgufMap, data_base int, info &mcore.GgufTensorInfo, expected int) []f32 {
+    $out := []f32{}
+    if expected > 0 { out.reserve(expected) }
+    _ := gguf_stream_f32_into(f, gm, data_base, info, expected, $&out) >>>
+    << out
+}
+
+fn gguf_stream_quant_compact_at(f &os.File, gm &mcore.GgufMap, start int, tname &string, gtype int, n_elems int,
+                                rows int, cols int, slice_elems int, compact $&mcore.CompactWeights) int {
+    $blk_elems := tensor.QK_K
+    $blk_bytes := tensor.Q4_K_BYTES
+    $kind := common.COMPACT_Q4_K
+    if gtype == common.GGML_TYPE_Q2_K {
+        blk_bytes = tensor.Q2_K_BYTES
+        kind = common.COMPACT_Q2_K
+    } else if gtype == common.GGML_TYPE_Q3_K {
+        blk_bytes = tensor.Q3_K_BYTES
+        kind = common.COMPACT_Q3_K
+    } else if gtype == common.GGML_TYPE_Q5_K {
+        blk_bytes = tensor.Q5_K_BYTES
+        kind = common.COMPACT_Q5_K
+    } else if gtype == common.GGML_TYPE_Q6_K {
+        blk_bytes = tensor.Q6_K_BYTES
+        kind = common.COMPACT_Q6_K
+    } else if gtype == common.GGML_TYPE_IQ3_S {
+        blk_bytes = mt.IQ3_S_BYTES
+        kind = common.COMPACT_IQ3_S
+    } else if gtype == common.GGML_TYPE_Q4_1 {
+        blk_elems = tensor.GGML_BLOCK_VALUES
+        blk_bytes = tensor.Q4_1_BYTES
+        kind = common.COMPACT_Q4_1
+    } else if gtype == common.GGML_TYPE_Q5_0 {
+        blk_elems = tensor.GGML_BLOCK_VALUES
+        blk_bytes = tensor.Q5_0_BYTES
+        kind = common.COMPACT_Q5_0
+    } else if gtype == common.GGML_TYPE_Q5_1 {
+        blk_elems = tensor.GGML_BLOCK_VALUES
+        blk_bytes = tensor.Q5_1_BYTES
+        kind = common.COMPACT_Q5_1
+    } else if gtype == common.GGML_TYPE_Q8_0 {
+        blk_elems = tensor.GGML_BLOCK_VALUES
+        blk_bytes = tensor.Q8_0_BYTES
+        kind = common.COMPACT_Q8_0
+    } else if gtype != common.GGML_TYPE_Q4_K {
+        >> errors.new("expected quantized gguf tensor for " + (*tname))
+    }
+    if n_elems != slice_elems || cols <= 0 || cols % blk_elems != 0 {
+        >> errors.new("gguf quantized tensor shape mismatch for " + (*tname))
+    }
+    nb := cols / blk_elems
+    row_bytes := common.checked_size_product(nb, blk_bytes) >>>
+    total_bytes := common.checked_size_product(rows, row_bytes) >>>
+    empty_shape := [0]
+    dummy := tensor.contiguous_view(tensor.dtype_f32(), &empty_shape, 0, 0) >>>
+    index := compact.views.len
+    if !ffi.is_null(gm.ptr) {
+        if start < 0 || start > gm.len || total_bytes > gm.len - start {
+            >> errors.new("mapped gguf quantized tensor out of range for " + (*tname))
+        }
+        compact.views.push(dummy)
+        compact.kinds.push(kind)
+        compact.raw_map_idx.push(0)
+        compact.raw_starts.push(start)
+        compact.raw_byte_lens.push(total_bytes)
+        compact.total_bytes += total_bytes
+        compact.raw_rows.push(rows)
+        compact.raw_cols.push(cols)
+        << -1 - index
+    }
+    _ := f.seek(start, os.SEEK_SET) >>>
+    chunk := common.read_exact(f, total_bytes) >>>
+    arena_start := compact.data.len
+    backing := $&compact.data
+    backing.push_str(chunk)
+    compact.views.push(dummy)
+    compact.kinds.push(kind)
+    compact.raw_map_idx.push(-1)
+    compact.raw_starts.push(arena_start)
+    compact.raw_byte_lens.push(total_bytes)
+    compact.total_bytes += total_bytes
+    compact.raw_rows.push(rows)
+    compact.raw_cols.push(cols)
+    << -1 - index
+}
+
+fn gguf_stream_matrix_at(f &os.File, gm &mcore.GgufMap, start int, tname &string, gtype int, n_elems int,
+                         rows int, cols int, slice_elems int,
+                         arena $&[]f32, compact $&mcore.CompactWeights) int {
+    if gtype == common.GGML_TYPE_Q2_K || gtype == common.GGML_TYPE_Q3_K ||
+       gtype == common.GGML_TYPE_Q4_K || gtype == common.GGML_TYPE_Q5_K || gtype == common.GGML_TYPE_Q6_K || gtype == common.GGML_TYPE_IQ3_S ||
+       gtype == common.GGML_TYPE_Q4_1 || gtype == common.GGML_TYPE_Q5_0 || gtype == common.GGML_TYPE_Q5_1 || gtype == common.GGML_TYPE_Q8_0 {
+        << gguf_stream_quant_compact_at(f, gm, start, tname, gtype, n_elems, rows, cols, slice_elems, compact) >>>
+    }
+    expected := rows * cols
+    if n_elems != slice_elems || expected < 0 {
+        >> errors.new("gguf tensor length mismatch for " + (*tname))
+    }
+    if gtype == common.GGML_TYPE_F32 {
+        offset := arena.len
+        length := common.checked_size_product(expected, 4) >>>
+        if !ffi.is_null(gm.ptr) {
+            if start < 0 || start > gm.len || length > gm.len - start {
+                >> errors.new("mapped gguf f32 matrix out of range for " + (*tname))
+            }
+            arena.resize_zero(offset + expected)
+            if expected > 0 {
+                unsafe { ffi.memcpy(ffi.offset(ffi.f32_mut_ptr(arena), offset * 4), ffi.offset(gm.ptr, start), length) }
+            }
+            << offset
+        }
+        _ := f.seek(start, os.SEEK_SET) >>>
+        chunk := common.read_exact(f, length) >>>
+        append_f32_segment(&chunk, 0, expected, arena)
+        << offset
+    }
+    dtype := engine.gguf_dense_dtype(gtype) >>>
+    length := common.checked_size_product(expected, dtype.element_bytes()) >>>
+    shape := [expected]
+    if !ffi.is_null(gm.ptr) {
+        if start < 0 || start > gm.len || length > gm.len - start {
+            >> errors.new("mapped gguf matrix out of range for " + (*tname))
+        }
+        view := tensor.contiguous_view(dtype, &shape, 0, length) >>>
+        index := compact.views.len
+        compact.views.push(view)
+        compact.kinds.push(common.COMPACT_DENSE)
+        compact.raw_map_idx.push(0)
+        compact.raw_starts.push(start)
+        compact.raw_byte_lens.push(length)
+        compact.total_bytes += length
+        compact.raw_rows.push(rows)
+        compact.raw_cols.push(cols)
+        << -1 - index
+    }
+    _ := f.seek(start, os.SEEK_SET) >>>
+    chunk := common.read_exact(f, length) >>>
+    view := tensor.contiguous_view(dtype, &shape, 0, chunk.len) >>>
+    << append_compact(&view, &chunk, &shape, compact) >>>
+}
+
+fn gguf_stream_matrix(f &os.File, gm &mcore.GgufMap, data_base int, info &mcore.GgufTensorInfo, rows int, cols int,
+                      arena $&[]f32, compact $&mcore.CompactWeights) int {
+    start := engine.gguf_tensor_start(data_base, info) >>>
+    << gguf_stream_matrix_at(f, gm, start, &info.name, info.gtype, info.n_elems, rows, cols, rows * cols, arena, compact) >>>
+}
+
+fn gguf_stream_q4_0_at(f &os.File, gm &mcore.GgufMap, start int, tname &string, gtype int, n_elems int,
+                       rows int, cols int, slice_elems int,
+                       qs $&[]u8, scales $&[]f32) int {
+    if n_elems != slice_elems || cols % 32 != 0 {
+        >> errors.new("gguf q4_0 tensor shape mismatch for " + (*tname))
+    }
+    if gtype != common.GGML_TYPE_Q4_0 {
+        >> errors.new("expected Q4_0 gguf tensor for " + (*tname))
+    }
+    blk_off := scales.len
+    nb := cols / 32
+    if !ffi.is_null(gm.ptr) {
+        n_blks := rows * nb
+        total_bytes := common.checked_size_product(n_blks, 18) >>>
+        if start < 0 || start > gm.len || total_bytes > gm.len - start {
+            >> errors.new("mapped gguf q4_0 matrix out of range for " + (*tname))
+        }
+        unsafe {
+            base := ffi.offset(gm.ptr, start)
+            for b in 0:n_blks {
+                bo := b * 18
+                scales.push(math.float16_to_f32(int(ffi.read_u16(base, bo))))
+                for j in 0:16 {
+                    qs.push(ffi.read_u8(base, bo + 2 + j))
+                }
+            }
+        }
+        << blk_off
+    }
+    _ := f.seek(start, os.SEEK_SET) >>>
+    $rem := rows
+    while rem > 0 {
+        $cr := rem
+        if cr > 1024 { cr = 1024 }
+        n_blks := cr * nb
+        chunk := common.read_exact(f, n_blks * 18) >>>
+        $pos := 0
+        for _ in 0:n_blks {
+            block := tensor.read_q4_0(&chunk, pos) >>>
+            scales.push(block.scale.to_f32())
+            for j in 0:16 {
+                qs.push(block.packed[j])
+            }
+            pos += tensor.Q4_0_BYTES
+        }
+        rem -= cr
+    }
+    << blk_off
+}
+
+fn gguf_stream_q4_0(f &os.File, gm &mcore.GgufMap, data_base int, info &mcore.GgufTensorInfo, rows int, cols int,
+                    qs $&[]u8, scales $&[]f32) int {
+    << gguf_stream_q4_0_at(f, gm, data_base + info.offset, &info.name, info.gtype, info.n_elems, rows, cols, rows * cols, qs, scales) >>>
+}
+
+fn gguf_stream_q8_0_at(f &os.File, gm &mcore.GgufMap, start int, tname &string, gtype int, n_elems int,
+                       rows int, cols int, slice_elems int,
+                       qs $&[]i8, scales $&[]f32) int {
+    if n_elems != slice_elems || cols % 32 != 0 {
+        >> errors.new("gguf q8_0 tensor shape mismatch for " + (*tname))
+    }
+    if gtype != common.GGML_TYPE_Q8_0 {
+        >> errors.new("expected Q8_0 gguf tensor for " + (*tname))
+    }
+    blk_off := scales.len
+    nb := cols / 32
+    if !ffi.is_null(gm.ptr) {
+        n_blks := rows * nb
+        total_bytes := common.checked_size_product(n_blks, 34) >>>
+        if start < 0 || start > gm.len || total_bytes > gm.len - start {
+            >> errors.new("mapped gguf q8_0 matrix out of range for " + (*tname))
+        }
+        unsafe {
+            base := ffi.offset(gm.ptr, start)
+            for b in 0:n_blks {
+                bo := b * 34
+                scales.push(math.float16_to_f32(int(ffi.read_u16(base, bo))))
+                for j in 0:32 {
+                    qs.push(ffi.read_i8(base, bo + 2 + j))
+                }
+            }
+        }
+        << blk_off
+    }
+    _ := f.seek(start, os.SEEK_SET) >>>
+    $rem := rows
+    while rem > 0 {
+        $cr := rem
+        if cr > 1024 { cr = 1024 }
+        n_blks := cr * nb
+        chunk := common.read_exact(f, n_blks * 34) >>>
+        $pos := 0
+        for _ in 0:n_blks {
+            block := tensor.read_q8_0(&chunk, pos) >>>
+            scales.push(block.scale.to_f32())
+            for j in 0:32 {
+                qs.push(block.quants[j])
+            }
+            pos += tensor.Q8_0_BYTES
+        }
+        rem -= cr
+    }
+    << blk_off
+}
+
+fn gguf_stream_q8_0(f &os.File, gm &mcore.GgufMap, data_base int, info &mcore.GgufTensorInfo, rows int, cols int,
+                    qs $&[]i8, scales $&[]f32) int {
+    << gguf_stream_q8_0_at(f, gm, data_base + info.offset, &info.name, info.gtype, info.n_elems, rows, cols, rows * cols, qs, scales) >>>
+}
+
+
+
+
+fn load_layer_matrix_at(f &os.File, gm &mcore.GgufMap, start int, tname &string, gtype int, n_elems int,
+                         rows int, cols int, slice_elems int,
+                         is_q4 bool, is_q8 bool, layers_p4 bool,
+                         q4_qs $&[]u8, q4_scales $&[]f32,
+                         q4_p4k4_qs $&[]u8, q4_p4k4_scales $&[]u16, q4_p4k4_cur $&int,
+                         q8_qs $&[]i8, q8_scales $&[]f32,
+                         q8_p4k4_qs $&[]i8, q8_p4k4_scales $&[]u16, q8_p4k4_cur $&int,
+                         weights $&[]f32, compact $&mcore.CompactWeights) int {
+    if is_q4 && gtype == common.GGML_TYPE_Q4_0 {
+        if layers_p4 {
+            << engine.gguf_stream_q4_0_p4k4_at(f, gm, start, tname, gtype, n_elems, rows, cols, slice_elems, q4_p4k4_qs, q4_p4k4_scales, q4_p4k4_cur) >>>
+        }
+        << gguf_stream_q4_0_at(f, gm, start, tname, gtype, n_elems, rows, cols, slice_elems, q4_qs, q4_scales) >>>
+    }
+    if is_q8 && gtype == common.GGML_TYPE_Q8_0 {
+        if layers_p4 {
+            << engine.gguf_stream_q8_0_p4k4_at(f, gm, start, tname, gtype, n_elems, rows, cols, slice_elems, q8_p4k4_qs, q8_p4k4_scales, q8_p4k4_cur) >>>
+        }
+        << gguf_stream_q8_0_at(f, gm, start, tname, gtype, n_elems, rows, cols, slice_elems, q8_qs, q8_scales) >>>
+    }
+    << gguf_stream_matrix_at(f, gm, start, tname, gtype, n_elems, rows, cols, slice_elems, weights, compact) >>>
+}
+
+fn load_layer_matrix(f &os.File, gm &mcore.GgufMap, data_base int, info &mcore.GgufTensorInfo, rows int, cols int,
+                     is_q4 bool, is_q8 bool, layers_p4 bool,
+                     q4_qs $&[]u8, q4_scales $&[]f32,
+                     q4_p4k4_qs $&[]u8, q4_p4k4_scales $&[]u16, q4_p4k4_cur $&int,
+                     q8_qs $&[]i8, q8_scales $&[]f32,
+                     q8_p4k4_qs $&[]i8, q8_p4k4_scales $&[]u16, q8_p4k4_cur $&int,
+                     weights $&[]f32, compact $&mcore.CompactWeights) int {
+    start := engine.gguf_tensor_start(data_base, info) >>>
+    << load_layer_matrix_at(f, gm, start, &info.name, info.gtype, info.n_elems, rows, cols, rows * cols,
+                            is_q4, is_q8, layers_p4, q4_qs, q4_scales, q4_p4k4_qs, q4_p4k4_scales, q4_p4k4_cur,
+                            q8_qs, q8_scales, q8_p4k4_qs, q8_p4k4_scales, q8_p4k4_cur, weights, compact) >>>
+}
+
+fn gguf_slice_byte_size(gtype int, rows int, cols int) int {
+    if gtype == common.GGML_TYPE_Q4_0 { << common.checked_size_product(rows, (cols / 32) * 18) >>> }
+    if gtype == common.GGML_TYPE_Q4_1 { << common.checked_size_product(rows, (cols / 32) * tensor.Q4_1_BYTES) >>> }
+    if gtype == common.GGML_TYPE_Q8_0 { << common.checked_size_product(rows, (cols / 32) * 34) >>> }
+    if gtype == common.GGML_TYPE_Q5_0 { << common.checked_size_product(rows, (cols / 32) * tensor.Q5_0_BYTES) >>> }
+    if gtype == common.GGML_TYPE_Q5_1 { << common.checked_size_product(rows, (cols / 32) * tensor.Q5_1_BYTES) >>> }
+    if gtype == common.GGML_TYPE_Q2_K { << common.checked_size_product(rows, (cols / tensor.QK_K) * tensor.Q2_K_BYTES) >>> }
+    if gtype == common.GGML_TYPE_Q3_K { << common.checked_size_product(rows, (cols / tensor.QK_K) * tensor.Q3_K_BYTES) >>> }
+    if gtype == common.GGML_TYPE_Q4_K { << common.checked_size_product(rows, (cols / tensor.QK_K) * tensor.Q4_K_BYTES) >>> }
+    if gtype == common.GGML_TYPE_Q5_K { << common.checked_size_product(rows, (cols / tensor.QK_K) * tensor.Q5_K_BYTES) >>> }
+    if gtype == common.GGML_TYPE_Q6_K { << common.checked_size_product(rows, (cols / tensor.QK_K) * tensor.Q6_K_BYTES) >>> }
+    if gtype == common.GGML_TYPE_IQ3_S { << common.checked_size_product(rows, (cols / tensor.QK_K) * mt.IQ3_S_BYTES) >>> }
+    if gtype == common.GGML_TYPE_F32 { << common.checked_size_product(rows * cols, 4) >>> }
+    dtype := engine.gguf_dense_dtype(gtype) >>>
+    << common.checked_size_product(rows * cols, dtype.element_bytes()) >>>
+}
+
+fn load_layer_matrix_slices(f &os.File, gm &mcore.GgufMap, data_base int, info &mcore.GgufTensorInfo, count int, rows int, cols int,
+                            is_q4 bool, is_q8 bool, layers_p4 bool,
+                            q4_qs $&[]u8, q4_scales $&[]f32,
+                            q4_p4k4_qs $&[]u8, q4_p4k4_scales $&[]u16, q4_p4k4_cur $&int,
+                            q8_qs $&[]i8, q8_scales $&[]f32,
+                            q8_p4k4_qs $&[]i8, q8_p4k4_scales $&[]u16, q8_p4k4_cur $&int,
+                            weights $&[]f32, compact $&mcore.CompactWeights) []int {
+    total_elems := count * rows * cols
+    base_start := engine.gguf_tensor_start(data_base, info) >>>
+    slice_bytes := gguf_slice_byte_size(info.gtype, rows, cols) >>>
+    $offs := []int{}
+    for e in 0:count {
+        off := load_layer_matrix_at(f, gm, base_start + e * slice_bytes, &info.name, info.gtype, info.n_elems,
+                                    rows, cols, total_elems, is_q4, is_q8, layers_p4,
+                                    q4_qs, q4_scales, q4_p4k4_qs, q4_p4k4_scales, q4_p4k4_cur,
+                                    q8_qs, q8_scales, q8_p4k4_qs, q8_p4k4_scales, q8_p4k4_cur,
+                                    weights, compact) >>>
+        offs.push(off)
+    }
+    << offs
+}
+
+fn count_layer_quant_elems(tensors &[]mcore.GgufTensorInfo, l int, cfg &mcore.ModelConfig, gtype int) int {
+    dim := cfg.dim
+    kv_dim := cfg.kv_dim
+    hidden_dim := cfg.hidden_dim
+    expert_count := cfg.expert_count
+    expert_hidden := cfg.expert_hidden_dim
+    shared_hidden := cfg.shared_expert_hidden_dim
+    p := "blk." + str(l) + "."
+    $l_elems := 0
+    ssm_i := find_gguf_tensor(tensors, p + "ssm_in.weight")
+    if ssm_i >= 0 && cfg.ssm_inner_size > 0 {
+        d_inner := cfg.ssm_inner_size
+        d_state := cfg.ssm_state_size
+        dt_rank := cfg.ssm_time_step_rank
+        sx_i := find_gguf_tensor(tensors, p + "ssm_x.weight")
+        sdt_i := find_gguf_tensor(tensors, p + "ssm_dt.weight")
+        so_i := find_gguf_tensor(tensors, p + "ssm_out.weight")
+        if tensors[ssm_i].gtype == gtype && (dim % 32 == 0) { l_elems += (2 * d_inner) * dim }
+        if sx_i >= 0 && tensors[sx_i].gtype == gtype && (d_inner % 32 == 0) { l_elems += (dt_rank + 2 * d_state) * d_inner }
+        if sdt_i >= 0 && tensors[sdt_i].gtype == gtype && (dt_rank % 32 == 0) { l_elems += d_inner * dt_rank }
+        if so_i >= 0 && tensors[so_i].gtype == gtype && (d_inner % 32 == 0) { l_elems += dim * d_inner }
+        << l_elems
+    }
+    if cfg.kv_lora_rank > 0 {
+        qa_i := find_gguf_tensor(tensors, p + "attn_q_a.weight")
+        qb_i := find_gguf_tensor(tensors, p + "attn_q_b.weight")
+        q_i := find_gguf_tensor(tensors, p + "attn_q.weight")
+        kva_i := find_gguf_tensor(tensors, p + "attn_kv_a_mqa.weight")
+        kvb_i := find_gguf_tensor(tensors, p + "attn_kv_b.weight")
+        o_i := find_gguf_tensor(tensors, p + "attn_output.weight")
+        if qa_i >= 0 && tensors[qa_i].gtype == gtype { l_elems += cfg.q_lora_rank * dim }
+        if qb_i >= 0 && tensors[qb_i].gtype == gtype { l_elems += cfg.q_dim * cfg.q_lora_rank }
+        if qa_i < 0 && q_i >= 0 && tensors[q_i].gtype == gtype { l_elems += cfg.q_dim * dim }
+        if kva_i >= 0 && tensors[kva_i].gtype == gtype { l_elems += (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * dim }
+        if kvb_i >= 0 && tensors[kvb_i].gtype == gtype { l_elems += cfg.n_heads * (cfg.qk_nope_head_dim + cfg.v_head_dim) * cfg.kv_lora_rank }
+        if o_i >= 0 && tensors[o_i].gtype == gtype { l_elems += dim * cfg.n_heads * cfg.v_head_dim }
+    } else {
+        q_i := find_gguf_tensor(tensors, p + "attn_q.weight")
+        k_i := find_gguf_tensor(tensors, p + "attn_k.weight")
+        v_i := find_gguf_tensor(tensors, p + "attn_v.weight")
+        o_i := find_gguf_tensor(tensors, p + "attn_output.weight")
+        $qd := cfg.q_dim
+        if qd <= 0 { qd = dim }
+        if q_i >= 0 && tensors[q_i].gtype == gtype { l_elems += qd * dim }
+        if k_i >= 0 && tensors[k_i].gtype == gtype { l_elems += kv_dim * dim }
+        if v_i >= 0 && tensors[v_i].gtype == gtype { l_elems += kv_dim * dim }
+        if o_i >= 0 && tensors[o_i].gtype == gtype { l_elems += dim * qd }
+    }
+    g_i := find_gguf_tensor(tensors, p + "ffn_gate.weight")
+    u_i := find_gguf_tensor(tensors, p + "ffn_up.weight")
+    d_i := find_gguf_tensor(tensors, p + "ffn_down.weight")
+    if g_i >= 0 && tensors[g_i].gtype == gtype { l_elems += hidden_dim * dim }
+    if u_i >= 0 && tensors[u_i].gtype == gtype { l_elems += hidden_dim * dim }
+    if d_i >= 0 && tensors[d_i].gtype == gtype { l_elems += dim * hidden_dim }
+    if expert_count > 0 {
+        gx_i := find_gguf_tensor(tensors, p + "ffn_gate_exps.weight")
+        ux_i := find_gguf_tensor(tensors, p + "ffn_up_exps.weight")
+        dx_i := find_gguf_tensor(tensors, p + "ffn_down_exps.weight")
+        if gx_i >= 0 && tensors[gx_i].gtype == gtype { l_elems += expert_count * expert_hidden * dim }
+        if ux_i >= 0 && tensors[ux_i].gtype == gtype { l_elems += expert_count * expert_hidden * dim }
+        if dx_i >= 0 && tensors[dx_i].gtype == gtype { l_elems += expert_count * dim * expert_hidden }
+        if gx_i < 0 {
+            for e in 0:expert_count {
+                es := str(e)
+                ge_i := find_gguf_tensor(tensors, p + "ffn_gate." + es + ".weight")
+                ue_i := find_gguf_tensor(tensors, p + "ffn_up." + es + ".weight")
+                de_i := find_gguf_tensor(tensors, p + "ffn_down." + es + ".weight")
+                if ge_i >= 0 && tensors[ge_i].gtype == gtype { l_elems += expert_hidden * dim }
+                if ue_i >= 0 && tensors[ue_i].gtype == gtype { l_elems += expert_hidden * dim }
+                if de_i >= 0 && tensors[de_i].gtype == gtype { l_elems += dim * expert_hidden }
+            }
+        }
+        if shared_hidden > 0 {
+            sg_i := find_gguf_tensor(tensors, p + "ffn_gate_shexp.weight")
+            su_i := find_gguf_tensor(tensors, p + "ffn_up_shexp.weight")
+            sd_i := find_gguf_tensor(tensors, p + "ffn_down_shexp.weight")
+            if sg_i >= 0 && tensors[sg_i].gtype == gtype { l_elems += shared_hidden * dim }
+            if su_i >= 0 && tensors[su_i].gtype == gtype { l_elems += shared_hidden * dim }
+            if sd_i >= 0 && tensors[sd_i].gtype == gtype { l_elems += dim * shared_hidden }
+        }
+    }
+    << l_elems
+}
+
+fn load_mamba_matrix(f &os.File, gm &mcore.GgufMap, data_base int, info &mcore.GgufTensorInfo, rows int, cols int,
+                     is_q4 bool, is_q8 bool, layers_p4 bool,
+                     q4_qs $&[]u8, q4_scales $&[]f32,
+                     q4_p4k4_qs $&[]u8, q4_p4k4_scales $&[]u16, q4_p4k4_cur $&int,
+                     q8_qs $&[]i8, q8_scales $&[]f32,
+                     q8_p4k4_qs $&[]i8, q8_p4k4_scales $&[]u16, q8_p4k4_cur $&int,
+                     weights $&[]f32, compact $&mcore.CompactWeights, qmode_out $&int) int {
+    if is_q4 && info.gtype == common.GGML_TYPE_Q4_0 && (cols % 32 == 0) && (!layers_p4 || rows % 4 == 0) {
+        *qmode_out = 1
+        << load_layer_matrix(f, gm, data_base, info, rows, cols, true, false, layers_p4, q4_qs, q4_scales, q4_p4k4_qs, q4_p4k4_scales, q4_p4k4_cur, q8_qs, q8_scales, q8_p4k4_qs, q8_p4k4_scales, q8_p4k4_cur, weights, compact) >>>
+    }
+    if is_q8 && info.gtype == common.GGML_TYPE_Q8_0 && (cols % 32 == 0) && (!layers_p4 || rows % 4 == 0) {
+        *qmode_out = 2
+        << load_layer_matrix(f, gm, data_base, info, rows, cols, false, true, layers_p4, q4_qs, q4_scales, q4_p4k4_qs, q4_p4k4_scales, q4_p4k4_cur, q8_qs, q8_scales, q8_p4k4_qs, q8_p4k4_scales, q8_p4k4_cur, weights, compact) >>>
+    }
+    *qmode_out = 0
+    << gguf_stream_matrix(f, gm, data_base, info, rows, cols, weights, compact) >>>
+}
+
+struct GgufLoadPlan {
+    emb_idx int
+    out_i int
+    is_mla bool
+    is_q4 bool
+    is_q8 bool
+    embed_q4 bool
+    layers_p4 bool
+    embed_p4 bool
+    lm_head_q4 bool
+    lm_head_q8 bool
+    lm_head_p4 bool
+    need_q4_blks int
+    need_q8_blks int
+    need_p4k4_q4_gbs int
+    need_p4k4_q8_gbs int
+}
+
+fn gguf_detect_quant_plan(tensors &[]mcore.GgufTensorInfo, cfg &mcore.ModelConfig, use_p4 bool) GgufLoadPlan {
+    dim := cfg.dim
+    hidden_dim := cfg.hidden_dim
+    n_layers := cfg.n_layers
+    kv_dim := cfg.kv_dim
+    vocab_size := cfg.vocab_size
+
+    emb_idx := find_gguf_tensor(tensors, "token_embd.weight")
+    if emb_idx < 0 { >> errors.new("missing token_embd.weight") }
+    is_mla := cfg.kv_lora_rank > 0 && find_gguf_tensor(tensors, "blk.0.attn_kv_a_mqa.weight") >= 0
+    $q0_idx := find_gguf_tensor(tensors, "blk.0.attn_q.weight")
+    if q0_idx < 0 && is_mla { q0_idx = find_gguf_tensor(tensors, "blk.0.attn_q_a.weight") }
+    if q0_idx < 0 && is_mla { q0_idx = find_gguf_tensor(tensors, "blk.0.attn_kv_a_mqa.weight") }
+    if q0_idx < 0 {
+        for li in 0:n_layers {
+            lp := "blk." + str(li) + "."
+            qi := find_gguf_tensor(tensors, lp + "attn_q.weight")
+            if qi >= 0 {
+                q0_idx = qi
+                <-
+            }
+            si := find_gguf_tensor(tensors, lp + "ssm_in.weight")
+            if si >= 0 {
+                q0_idx = si
+                <-
+            }
+        }
+    }
+    if q0_idx < 0 { >> errors.new("missing blk.0.attn_q.weight") }
+    out_i := find_gguf_tensor(tensors, "output.weight")
+
+    is_q4 := tensors[q0_idx].gtype == common.GGML_TYPE_Q4_0
+    is_q8 := tensors[q0_idx].gtype == common.GGML_TYPE_Q8_0
+    embed_q4 := tensors[emb_idx].gtype == common.GGML_TYPE_Q4_0
+    exp_count := cfg.expert_count
+    exp_hidden := cfg.expert_hidden_dim
+    sh_hidden := cfg.shared_expert_hidden_dim
+    $layers_p4 := use_p4 && !cfg.is_gemma4 && (is_q4 || is_q8) && (dim % 4 == 0) && (cfg.q_dim % 4 == 0) && (kv_dim % 4 == 0) && (hidden_dim % 4 == 0)
+    if exp_count > 0 {
+        layers_p4 = layers_p4 && (exp_hidden % 4 == 0) && (sh_hidden <= 0 || sh_hidden % 4 == 0)
+    }
+    if is_mla {
+        layers_p4 = layers_p4 && (cfg.q_dim % 4 == 0) && ((cfg.n_heads * cfg.v_head_dim) % 4 == 0) &&
+                    ((cfg.kv_lora_rank + cfg.qk_rope_head_dim) % 4 == 0) &&
+                    ((cfg.n_heads * (cfg.qk_nope_head_dim + cfg.v_head_dim)) % 4 == 0) &&
+                    (cfg.q_lora_rank == 0 || cfg.q_lora_rank % 4 == 0)
+    }
+    if cfg.ssm_inner_size > 0 {
+        layers_p4 = layers_p4 && (cfg.ssm_inner_size % 4 == 0) && ((cfg.ssm_time_step_rank + 2 * cfg.ssm_state_size) % 4 == 0)
+    }
+    $embed_p4 := false
+    $lm_head_q4 := embed_q4
+    $lm_head_q8 := false
+    $lm_head_p4 := false
+    if out_i >= 0 {
+        lm_head_q4 = tensors[out_i].gtype == common.GGML_TYPE_Q4_0
+        lm_head_q8 = tensors[out_i].gtype == common.GGML_TYPE_Q8_0
+        lm_head_p4 = use_p4 && (vocab_size % 4 == 0) && (lm_head_q4 || lm_head_q8)
+    } else {
+        embed_p4 = use_p4 && embed_q4 && (vocab_size % 4 == 0)
+        lm_head_p4 = embed_p4
+    }
+
+    $need_q4_blks := 0
+    $need_q8_blks := 0
+    $need_p4k4_q4_gbs := 0
+    $need_p4k4_q8_gbs := 0
+
+    emb_elems := vocab_size * dim
+    if embed_q4 {
+        if embed_p4 { need_p4k4_q4_gbs += emb_elems / 128 }
+        else { need_q4_blks += emb_elems / 32 }
+    }
+    if is_q4 {
+        for l in 0:n_layers {
+            l_elems := count_layer_quant_elems(tensors, l, cfg, common.GGML_TYPE_Q4_0)
+            if layers_p4 { need_p4k4_q4_gbs += l_elems / 128 }
+            else { need_q4_blks += l_elems / 32 }
+        }
+    }
+    if is_q8 {
+        for l in 0:n_layers {
+            l_elems := count_layer_quant_elems(tensors, l, cfg, common.GGML_TYPE_Q8_0)
+            if layers_p4 { need_p4k4_q8_gbs += l_elems / 128 }
+            else { need_q8_blks += l_elems / 32 }
+        }
+    }
+    if out_i >= 0 {
+        out_elems := vocab_size * dim
+        if lm_head_q4 {
+            if lm_head_p4 { need_p4k4_q4_gbs += out_elems / 128 }
+            else { need_q4_blks += out_elems / 32 }
+        } else if lm_head_q8 {
+            if lm_head_p4 { need_p4k4_q8_gbs += out_elems / 128 }
+            else { need_q8_blks += out_elems / 32 }
+        }
+    }
+    << GgufLoadPlan{
+        emb_idx: emb_idx, out_i: out_i, is_mla: is_mla, is_q4: is_q4, is_q8: is_q8,
+        embed_q4: embed_q4, layers_p4: layers_p4, embed_p4: embed_p4,
+        lm_head_q4: lm_head_q4, lm_head_q8: lm_head_q8, lm_head_p4: lm_head_p4,
+        need_q4_blks: need_q4_blks, need_q8_blks: need_q8_blks,
+        need_p4k4_q4_gbs: need_p4k4_q4_gbs, need_p4k4_q8_gbs: need_p4k4_q8_gbs
+    }
+}
+
+fn gguf_push_empty_moe_layer(m $&mcore.Model) {
+    m.moe_layer.push(false)
+    m.moe_gate_inp_off.push(0)
+    m.moe_exp_probs_bias.push([]f32{})
+    m.moe_w1_off.push([]int{})
+    m.moe_w2_off.push([]int{})
+    m.moe_w3_off.push([]int{})
+    m.moe_has_shared.push(false)
+    m.moe_sh_w1_off.push(0)
+    m.moe_sh_w2_off.push(0)
+    m.moe_sh_w3_off.push(0)
+    m.moe_has_sh_gate.push(false)
+    m.moe_sh_gate_inp_off.push(0)
+}
+
+fn gguf_push_ones(dst $&[][]f32, n int) {
+    $v := []f32{}
+    for _ in 0:n { v.push(f32(1.0)) }
+    dst.push(~v)
+}
+
+fn gguf_load_layer_mamba(f &os.File, gm &mcore.GgufMap, data_base int,
+                         tensors &[]mcore.GgufTensorInfo, prefix &string, l int, an_i int, ssm_in_i int,
+                         q4_p4k4_cur $&int, q8_p4k4_cur $&int, m $&mcore.Model) int {
+    dim := m.cfg.dim
+    kv_dim := m.cfg.kv_dim
+    head_dim := m.cfg.head_dim
+    d_inner := m.cfg.ssm_inner_size
+    d_conv := m.cfg.ssm_conv_kernel
+    d_state := m.cfg.ssm_state_size
+    dt_rank := m.cfg.ssm_time_step_rank
+    is_q4 := m.is_q4
+    is_q8 := m.is_q8
+    layers_p4 := m.layers_p4
+    if d_inner <= 0 || d_state <= 0 || d_conv <= 0 || dt_rank <= 0 {
+        >> errors.new("missing mamba ssm metadata in gguf")
+    }
+    ssm_c_i := find_gguf_tensor(tensors, (*prefix) + "ssm_conv1d.weight")
+    ssm_cb_i := find_gguf_tensor(tensors, (*prefix) + "ssm_conv1d.bias")
+    ssm_x_i := find_gguf_tensor(tensors, (*prefix) + "ssm_x.weight")
+    ssm_dt_i := find_gguf_tensor(tensors, (*prefix) + "ssm_dt.weight")
+    ssm_dtb_i := find_gguf_tensor(tensors, (*prefix) + "ssm_dt.bias")
+    ssm_a_i := find_gguf_tensor(tensors, (*prefix) + "ssm_a")
+    ssm_d_i := find_gguf_tensor(tensors, (*prefix) + "ssm_d")
+    ssm_out_i := find_gguf_tensor(tensors, (*prefix) + "ssm_out.weight")
+    if an_i < 0 || ssm_c_i < 0 || ssm_x_i < 0 || ssm_dt_i < 0 || ssm_a_i < 0 || ssm_d_i < 0 || ssm_out_i < 0 {
+        >> errors.new("missing gguf mamba ssm tensor in layer " + str(l))
+    }
+    m.is_mamba = true
+    m.mamba_layer.push(true)
+    an := gguf_stream_f32_slice(f, gm, data_base, &tensors[an_i], dim) >>>
+    m.attn_norms.push(an)
+    m.ffn_norms.push([]f32{})
+
+    $qm_in := 0
+    in_off := load_mamba_matrix(f, gm, data_base, &tensors[ssm_in_i], 2 * d_inner, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights, $&qm_in) >>>
+    m.ssm_in_off.push(in_off)
+    m.ssm_in_qmode.push(qm_in)
+
+    cw := gguf_stream_f32_slice(f, gm, data_base, &tensors[ssm_c_i], d_inner * d_conv) >>>
+    m.ssm_conv1d_w.push(cw)
+    if ssm_cb_i >= 0 {
+        cb := gguf_stream_f32_slice(f, gm, data_base, &tensors[ssm_cb_i], d_inner) >>>
+        m.ssm_conv1d_b.push(cb)
+    } else {
+        m.ssm_conv1d_b.push(common.alloc_zeros(d_inner))
+    }
+
+    $qm_x := 0
+    x_off := load_mamba_matrix(f, gm, data_base, &tensors[ssm_x_i], dt_rank + 2 * d_state, d_inner, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights, $&qm_x) >>>
+    m.ssm_x_off.push(x_off)
+    m.ssm_x_qmode.push(qm_x)
+
+    $qm_dt := 0
+    dt_off := load_mamba_matrix(f, gm, data_base, &tensors[ssm_dt_i], d_inner, dt_rank, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights, $&qm_dt) >>>
+    m.ssm_dt_off.push(dt_off)
+    m.ssm_dt_qmode.push(qm_dt)
+
+    if ssm_dtb_i >= 0 {
+        dtb := gguf_stream_f32_slice(f, gm, data_base, &tensors[ssm_dtb_i], d_inner) >>>
+        m.ssm_dt_b.push(dtb)
+    } else {
+        m.ssm_dt_b.push(common.alloc_zeros(d_inner))
+    }
+
+    sa := gguf_stream_f32_slice(f, gm, data_base, &tensors[ssm_a_i], d_inner * d_state) >>>
+    m.ssm_a.push(sa)
+    sd := gguf_stream_f32_slice(f, gm, data_base, &tensors[ssm_d_i], d_inner) >>>
+    m.ssm_d.push(sd)
+
+    $qm_out := 0
+    out_off := load_mamba_matrix(f, gm, data_base, &tensors[ssm_out_i], dim, d_inner, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights, $&qm_out) >>>
+    m.ssm_out_off.push(out_off)
+    m.ssm_out_qmode.push(qm_out)
+
+    if m.has_qkv_bias {
+        m.bq.push(common.alloc_zeros(dim))
+        m.bk.push(common.alloc_zeros(kv_dim))
+        m.bv.push(common.alloc_zeros(kv_dim))
+    }
+    if m.has_qk_norm {
+        gguf_push_ones($&m.q_norms, head_dim)
+        gguf_push_ones($&m.k_norms, head_dim)
+    }
+    if m.has_post_norms {
+        gguf_push_ones($&m.post_attn_norms, dim)
+        gguf_push_ones($&m.post_ffn_norms, dim)
+    }
+    m.wq_off.push(0)
+    m.wk_off.push(0)
+    m.wv_off.push(0)
+    m.wo_off.push(0)
+    m.w1_off.push(0)
+    m.w2_off.push(0)
+    m.w3_off.push(0)
+    if m.is_mla {
+        m.mla_has_qlora.push(false)
+        m.mla_qa_off.push(0)
+        m.mla_qa_norm.push([]f32{})
+        m.mla_qb_off.push(0)
+        m.mla_kva_off.push(0)
+        m.mla_kva_norm.push([]f32{})
+        m.mla_kvb_off.push(0)
+    }
+    if m.is_moe { gguf_push_empty_moe_layer(m) }
+    << 0
+}
+
+fn gguf_load_layer_mla(f &os.File, gm &mcore.GgufMap, data_base int,
+                       tensors &[]mcore.GgufTensorInfo,
+                       qa_i int, qan_i int, qb_i int, wq_i int,
+                       kva_i int, kvan_i int, kvb_i int, wo_i int,
+                       q4_p4k4_cur $&int, q8_p4k4_cur $&int, m $&mcore.Model) int {
+    dim := m.cfg.dim
+    q_dim := m.cfg.q_dim
+    q_rank := m.cfg.q_lora_rank
+    kv_rank := m.cfg.kv_lora_rank
+    qk_nope := m.cfg.qk_nope_head_dim
+    qk_rope := m.cfg.qk_rope_head_dim
+    v_hd := m.cfg.v_head_dim
+    n_heads := m.cfg.n_heads
+    is_q4 := m.is_q4
+    is_q8 := m.is_q8
+    layers_p4 := m.layers_p4
+    if qa_i >= 0 {
+        m.mla_has_qlora.push(true)
+        qa_off := load_layer_matrix(f, gm, data_base, &tensors[qa_i], q_rank, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+        m.mla_qa_off.push(qa_off)
+        qa_norm := gguf_stream_f32_slice(f, gm, data_base, &tensors[qan_i], q_rank) >>>
+        m.mla_qa_norm.push(qa_norm)
+        qb_off := load_layer_matrix(f, gm, data_base, &tensors[qb_i], q_dim, q_rank, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+        m.mla_qb_off.push(qb_off)
+        m.wq_off.push(0)
+    } else {
+        m.mla_has_qlora.push(false)
+        m.mla_qa_off.push(0)
+        m.mla_qa_norm.push([]f32{})
+        m.mla_qb_off.push(0)
+        wq_off := load_layer_matrix(f, gm, data_base, &tensors[wq_i], q_dim, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+        m.wq_off.push(wq_off)
+    }
+    kva_off := load_layer_matrix(f, gm, data_base, &tensors[kva_i], kv_rank + qk_rope, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+    m.mla_kva_off.push(kva_off)
+    kva_norm := gguf_stream_f32_slice(f, gm, data_base, &tensors[kvan_i], kv_rank) >>>
+    m.mla_kva_norm.push(kva_norm)
+    kvb_off := load_layer_matrix(f, gm, data_base, &tensors[kvb_i], n_heads * (qk_nope + v_hd), kv_rank, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+    m.mla_kvb_off.push(kvb_off)
+    m.wk_off.push(0)
+    m.wv_off.push(0)
+    wo_off := load_layer_matrix(f, gm, data_base, &tensors[wo_i], dim, n_heads * v_hd, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+    m.wo_off.push(wo_off)
+    << 0
+}
+
+fn gguf_load_layer_attn(f &os.File, gm &mcore.GgufMap, data_base int,
+                        tensors &[]mcore.GgufTensorInfo, l int,
+                        wq_i int, wk_i int, wv_i int, wo_i int,
+                        q_dim_l int, kv_dim_l int, has_kv_l bool,
+                        q4_p4k4_cur $&int, q8_p4k4_cur $&int, m $&mcore.Model) int {
+    dim := m.cfg.dim
+    is_q4 := m.is_q4
+    is_q8 := m.is_q8
+    layers_p4 := m.layers_p4
+    wq_off := load_layer_matrix(f, gm, data_base, &tensors[wq_i], q_dim_l, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+    m.wq_off.push(wq_off)
+    if has_kv_l {
+        wk_off := load_layer_matrix(f, gm, data_base, &tensors[wk_i], kv_dim_l, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+        m.wk_off.push(wk_off)
+        if wv_i >= 0 {
+            wv_off := load_layer_matrix(f, gm, data_base, &tensors[wv_i], kv_dim_l, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+            m.wv_off.push(wv_off)
+        } else {
+            m.cfg.layer_k_eq_v[l] = true
+            m.wv_off.push(0)
+        }
+    } else {
+        m.wk_off.push(0)
+        m.wv_off.push(0)
+    }
+    wo_off := load_layer_matrix(f, gm, data_base, &tensors[wo_i], dim, q_dim_l, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+    m.wo_off.push(wo_off)
+    << 0
+}
+
+fn gguf_load_layer_moe(f &os.File, gm &mcore.GgufMap, data_base int,
+                       tensors &[]mcore.GgufTensorInfo, prefix &string, l int, gi_i int,
+                       q4_p4k4_cur $&int, q8_p4k4_cur $&int, m $&mcore.Model) int {
+    dim := m.cfg.dim
+    exp_count := m.cfg.expert_count
+    exp_hidden := m.cfg.expert_hidden_dim
+    sh_hidden := m.cfg.shared_expert_hidden_dim
+    is_q4 := m.is_q4
+    is_q8 := m.is_q8
+    layers_p4 := m.layers_p4
+
+    m.w1_off.push(0)
+    m.w3_off.push(0)
+    m.w2_off.push(0)
+    m.moe_layer.push(true)
+    m.moe_gate_inp_off.push(gguf_stream_matrix(f, gm, data_base, &tensors[gi_i], exp_count, dim, $&m.weights, $&m.compact_weights) >>>)
+    $epb_i := find_gguf_tensor(tensors, (*prefix) + "ffn_exp_probs_b.bias")
+    if epb_i < 0 { epb_i = find_gguf_tensor(tensors, (*prefix) + "ffn_exp_probs_b") }
+    if epb_i >= 0 {
+        m.moe_exp_probs_bias.push(gguf_stream_f32_slice(f, gm, data_base, &tensors[epb_i], exp_count) >>>)
+    } else {
+        m.moe_exp_probs_bias.push([]f32{})
+    }
+    gx_i := find_gguf_tensor(tensors, (*prefix) + "ffn_gate_exps.weight")
+    ux_i := find_gguf_tensor(tensors, (*prefix) + "ffn_up_exps.weight")
+    dx_i := find_gguf_tensor(tensors, (*prefix) + "ffn_down_exps.weight")
+    if gx_i >= 0 && ux_i >= 0 && dx_i >= 0 {
+        m.moe_w1_off.push(load_layer_matrix_slices(f, gm, data_base, &tensors[gx_i], exp_count, exp_hidden, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>)
+        m.moe_w3_off.push(load_layer_matrix_slices(f, gm, data_base, &tensors[ux_i], exp_count, exp_hidden, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>)
+        m.moe_w2_off.push(load_layer_matrix_slices(f, gm, data_base, &tensors[dx_i], exp_count, dim, exp_hidden, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>)
+    } else {
+        $ew1 := []int{}
+        $ew3 := []int{}
+        $ew2 := []int{}
+        for e in 0:exp_count {
+            es := str(e)
+            ge_i := find_gguf_tensor(tensors, (*prefix) + "ffn_gate." + es + ".weight")
+            ue_i := find_gguf_tensor(tensors, (*prefix) + "ffn_up." + es + ".weight")
+            de_i := find_gguf_tensor(tensors, (*prefix) + "ffn_down." + es + ".weight")
+            if ge_i < 0 || ue_i < 0 || de_i < 0 {
+                >> errors.new("missing gguf expert tensor in layer " + str(l) + " expert " + es)
+            }
+            ew1.push(load_layer_matrix(f, gm, data_base, &tensors[ge_i], exp_hidden, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>)
+            ew3.push(load_layer_matrix(f, gm, data_base, &tensors[ue_i], exp_hidden, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>)
+            ew2.push(load_layer_matrix(f, gm, data_base, &tensors[de_i], dim, exp_hidden, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>)
+        }
+        m.moe_w1_off.push(~ew1)
+        m.moe_w3_off.push(~ew3)
+        m.moe_w2_off.push(~ew2)
+    }
+    sg_i := find_gguf_tensor(tensors, (*prefix) + "ffn_gate_shexp.weight")
+    su_i := find_gguf_tensor(tensors, (*prefix) + "ffn_up_shexp.weight")
+    sd_i := find_gguf_tensor(tensors, (*prefix) + "ffn_down_shexp.weight")
+    if sh_hidden > 0 && sg_i >= 0 && su_i >= 0 && sd_i >= 0 {
+        m.moe_has_shared.push(true)
+        m.moe_sh_w1_off.push(load_layer_matrix(f, gm, data_base, &tensors[sg_i], sh_hidden, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>)
+        m.moe_sh_w3_off.push(load_layer_matrix(f, gm, data_base, &tensors[su_i], sh_hidden, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>)
+        m.moe_sh_w2_off.push(load_layer_matrix(f, gm, data_base, &tensors[sd_i], dim, sh_hidden, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>)
+        sgi_i := find_gguf_tensor(tensors, (*prefix) + "ffn_gate_inp_shexp.weight")
+        if sgi_i >= 0 {
+            m.moe_has_sh_gate.push(true)
+            m.moe_sh_gate_inp_off.push(gguf_stream_matrix(f, gm, data_base, &tensors[sgi_i], 1, dim, $&m.weights, $&m.compact_weights) >>>)
+        } else {
+            m.moe_has_sh_gate.push(false)
+            m.moe_sh_gate_inp_off.push(0)
+        }
+    } else {
+        m.moe_has_shared.push(false)
+        m.moe_sh_w1_off.push(0)
+        m.moe_sh_w2_off.push(0)
+        m.moe_sh_w3_off.push(0)
+        m.moe_has_sh_gate.push(false)
+        m.moe_sh_gate_inp_off.push(0)
+    }
+    << 0
+}
+
+fn gguf_load_layer_ffn(f &os.File, gm &mcore.GgufMap, data_base int,
+                       tensors &[]mcore.GgufTensorInfo, w1_i int, w3_i int, w2_i int,
+                       hidden_l int, q4_p4k4_cur $&int, q8_p4k4_cur $&int, m $&mcore.Model) int {
+    dim := m.cfg.dim
+    is_q4 := m.is_q4
+    is_q8 := m.is_q8
+    layers_p4 := m.layers_p4
+    w1_off := load_layer_matrix(f, gm, data_base, &tensors[w1_i], hidden_l, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+    m.w1_off.push(w1_off)
+    w3_off := load_layer_matrix(f, gm, data_base, &tensors[w3_i], hidden_l, dim, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+    m.w3_off.push(w3_off)
+    w2_off := load_layer_matrix(f, gm, data_base, &tensors[w2_i], dim, hidden_l, is_q4, is_q8, layers_p4, $&m.q4_qs, $&m.q4_scales, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, q4_p4k4_cur, $&m.q8_qs, $&m.q8_scales, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, q8_p4k4_cur, $&m.weights, $&m.compact_weights) >>>
+    m.w2_off.push(w2_off)
+    if m.is_moe { gguf_push_empty_moe_layer(m) }
+    << 0
+}
+
+fn gguf_load_layer_ple(f &os.File, gm &mcore.GgufMap, data_base int,
+                       tensors &[]mcore.GgufTensorInfo, prefix &string, l int, m $&mcore.Model) int {
+    dim := m.cfg.dim
+    n_ple := m.cfg.n_embd_per_layer
+    if n_ple > 0 {
+        ig_i := find_gguf_tensor(tensors, (*prefix) + "inp_gate.weight")
+        pr_i := find_gguf_tensor(tensors, (*prefix) + "proj.weight")
+        pn_i := find_gguf_tensor(tensors, (*prefix) + "post_norm.weight")
+        if ig_i < 0 || pr_i < 0 || pn_i < 0 {
+            >> errors.new("missing gemma4 per-layer tensor in layer " + str(l))
+        }
+        m.ple_inp_gate_off.push(gguf_stream_matrix(f, gm, data_base, &tensors[ig_i], n_ple, dim, $&m.weights, $&m.compact_weights) >>>)
+        m.ple_proj_off.push(gguf_stream_matrix(f, gm, data_base, &tensors[pr_i], dim, n_ple, $&m.weights, $&m.compact_weights) >>>)
+        m.ple_post_norm.push(gguf_stream_f32_slice(f, gm, data_base, &tensors[pn_i], dim) >>>)
+    }
+    if m.cfg.is_gemma4 {
+        los_i := find_gguf_tensor(tensors, (*prefix) + "layer_output_scale.weight")
+        if los_i >= 0 {
+            los := gguf_stream_f32_slice(f, gm, data_base, &tensors[los_i], 1) >>>
+            m.layer_output_scale.push(los[0])
+        } else {
+            m.layer_output_scale.push(f32(1.0))
+        }
+    }
+    << 0
+}
+
+fn gguf_load_layer_norms_and_biases(f &os.File, gm &mcore.GgufMap, data_base int,
+                                    tensors &[]mcore.GgufTensorInfo, prefix &string, l int,
+                                    an_i int, fn_i int, hd_l int, q_dim_l int, kv_dim_l int, has_kv_l bool,
+                                    m $&mcore.Model) int {
+    dim := m.cfg.dim
+    head_dim := m.cfg.head_dim
+    is_gemma4 := m.cfg.is_gemma4
+    an := gguf_stream_f32_slice(f, gm, data_base, &tensors[an_i], dim) >>>
+    m.attn_norms.push(an)
+    fnm := gguf_stream_f32_slice(f, gm, data_base, &tensors[fn_i], dim) >>>
+    m.ffn_norms.push(fnm)
+
+    bq_i := find_gguf_tensor(tensors, (*prefix) + "attn_q.bias")
+    bk_i := find_gguf_tensor(tensors, (*prefix) + "attn_k.bias")
+    bv_i := find_gguf_tensor(tensors, (*prefix) + "attn_v.bias")
+    if bq_i >= 0 && bk_i >= 0 && bv_i >= 0 {
+        if !m.has_qkv_bias {
+            m.has_qkv_bias = true
+            for _ in 0:l {
+                m.bq.push(common.alloc_zeros(q_dim_l))
+                m.bk.push(common.alloc_zeros(kv_dim_l))
+                m.bv.push(common.alloc_zeros(kv_dim_l))
+            }
+        }
+        m.bq.push(gguf_stream_f32_slice(f, gm, data_base, &tensors[bq_i], q_dim_l) >>>)
+        m.bk.push(gguf_stream_f32_slice(f, gm, data_base, &tensors[bk_i], kv_dim_l) >>>)
+        m.bv.push(gguf_stream_f32_slice(f, gm, data_base, &tensors[bv_i], kv_dim_l) >>>)
+    } else if m.has_qkv_bias {
+        m.bq.push(common.alloc_zeros(q_dim_l))
+        m.bk.push(common.alloc_zeros(kv_dim_l))
+        m.bv.push(common.alloc_zeros(kv_dim_l))
+    }
+
+    qn_i := find_gguf_tensor(tensors, (*prefix) + "attn_q_norm.weight")
+    kn_i := find_gguf_tensor(tensors, (*prefix) + "attn_k_norm.weight")
+    if is_gemma4 {
+        if qn_i >= 0 {
+            if !m.has_qk_norm {
+                m.has_qk_norm = true
+                for _ in 0:l {
+                    m.q_norms.push([]f32{})
+                    m.k_norms.push([]f32{})
+                }
+            }
+            m.q_norms.push(gguf_stream_f32_slice(f, gm, data_base, &tensors[qn_i], hd_l) >>>)
+            if has_kv_l && kn_i >= 0 {
+                m.k_norms.push(gguf_stream_f32_slice(f, gm, data_base, &tensors[kn_i], hd_l) >>>)
+            } else {
+                m.k_norms.push([]f32{})
+            }
+        } else if m.has_qk_norm {
+            m.q_norms.push([]f32{})
+            m.k_norms.push([]f32{})
+        }
+    } else if qn_i >= 0 && kn_i >= 0 {
+        if !m.has_qk_norm {
+            m.has_qk_norm = true
+            for _ in 0:l {
+                gguf_push_ones($&m.q_norms, head_dim)
+                gguf_push_ones($&m.k_norms, head_dim)
+            }
+        }
+        m.q_norms.push(gguf_stream_f32_slice(f, gm, data_base, &tensors[qn_i], head_dim) >>>)
+        m.k_norms.push(gguf_stream_f32_slice(f, gm, data_base, &tensors[kn_i], head_dim) >>>)
+    } else if m.has_qk_norm {
+        gguf_push_ones($&m.q_norms, head_dim)
+        gguf_push_ones($&m.k_norms, head_dim)
+    }
+
+    pan_i := find_gguf_tensor(tensors, (*prefix) + "post_attention_norm.weight")
+    $pfn_i := find_gguf_tensor(tensors, (*prefix) + "ffn_post_norm.weight")
+    if pfn_i < 0 { pfn_i = find_gguf_tensor(tensors, (*prefix) + "post_ffw_norm.weight") }
+    if pan_i >= 0 || pfn_i >= 0 {
+        if !m.has_post_norms {
+            m.has_post_norms = true
+            for _ in 0:l {
+                gguf_push_ones($&m.post_attn_norms, dim)
+                gguf_push_ones($&m.post_ffn_norms, dim)
+            }
+        }
+        if pan_i >= 0 {
+            m.post_attn_norms.push(gguf_stream_f32_slice(f, gm, data_base, &tensors[pan_i], dim) >>>)
+        } else {
+            gguf_push_ones($&m.post_attn_norms, dim)
+        }
+        if pfn_i >= 0 {
+            m.post_ffn_norms.push(gguf_stream_f32_slice(f, gm, data_base, &tensors[pfn_i], dim) >>>)
+        } else {
+            gguf_push_ones($&m.post_ffn_norms, dim)
+        }
+    } else if m.has_post_norms {
+        gguf_push_ones($&m.post_attn_norms, dim)
+        gguf_push_ones($&m.post_ffn_norms, dim)
+    }
+    << 0
+}
+
+pub fn load_model_gguf_file(f &os.File, gm &mcore.GgufMap, ctx_limit int, use_p4 bool) mcore.Model {
+    $cfg := mcore.default_model_config()
+    $vocab := []string{}
+    $vocab_map := map[string]int{}
+    $bpe_merges := map[string]int{}
+    $tensors := []mcore.GgufTensorInfo{}
+    data_base := load_model_gguf_header(f, ctx_limit, $&cfg, $&vocab, $&vocab_map, $&bpe_merges, $&tensors) >>>
+
+    plan := gguf_detect_quant_plan(&tensors, &cfg, use_p4) >>>
+    dim := cfg.dim
+    hidden_dim := cfg.hidden_dim
+    n_layers := cfg.n_layers
+    head_dim := cfg.head_dim
+    kv_dim := cfg.kv_dim
+    vocab_size := cfg.vocab_size
+    exp_count := cfg.expert_count
+    is_gemma4 := cfg.is_gemma4
+    n_kv_layers := cfg.n_kv_layers
+    n_heads := cfg.n_heads
+    n_kv_heads := cfg.n_kv_heads
+    q_dim_base := cfg.q_dim
+    n_embd_ple := cfg.n_embd_per_layer
+    rope_dim := cfg.rope_dim
+    max_seq_len := cfg.max_seq_len
+    rope_theta := cfg.rope_theta
+    rope_freq_scale := cfg.rope_freq_scale
+    rope_scaling_type := cfg.rope_scaling_type + ""
+    rope_yarn_orig_ctx := cfg.rope_yarn_orig_ctx
+    rope_yarn_beta_fast := cfg.rope_yarn_beta_fast
+    rope_yarn_beta_slow := cfg.rope_yarn_beta_slow
+    rope_yarn_attn_factor := cfg.rope_yarn_attn_factor
+    rope_dim_swa := cfg.rope_dim_swa
+    rope_theta_swa := cfg.rope_theta_swa
+    eos_token_id := cfg.eos_token_id
+
+    $m := mcore.empty_model(cfg)
+    m.is_q4 = plan.is_q4
+    m.is_q8 = plan.is_q8
+    m.embed_q4 = plan.embed_q4
+    m.lm_head_q4 = plan.lm_head_q4
+    m.lm_head_q8 = plan.lm_head_q8
+    m.layers_p4 = plan.layers_p4
+    m.embed_p4 = plan.embed_p4
+    m.lm_head_p4 = plan.lm_head_p4
+    m.is_mla = plan.is_mla
+    m.is_moe = exp_count > 0
+    $q4_p4k4_cur := 0
+    $q8_p4k4_cur := 0
+
+    if plan.need_q4_blks > 0 {
+        m.q4_qs.reserve(plan.need_q4_blks * 16)
+        m.q4_scales.reserve(plan.need_q4_blks)
+    }
+    if plan.need_q8_blks > 0 {
+        m.q8_qs.reserve(plan.need_q8_blks * 32)
+        m.q8_scales.reserve(plan.need_q8_blks)
+    }
+    if plan.need_p4k4_q4_gbs > 0 {
+        m.q4_p4k4_qs.resize_zero(plan.need_p4k4_q4_gbs * 64)
+        m.q4_p4k4_scales.resize_zero(plan.need_p4k4_q4_gbs * 4)
+    }
+    if plan.need_p4k4_q8_gbs > 0 {
+        m.q8_p4k4_qs.resize_zero(plan.need_p4k4_q8_gbs * 128)
+        m.q8_p4k4_scales.resize_zero(plan.need_p4k4_q8_gbs * 4)
+    }
+
+    emb_i := plan.emb_idx
+    if plan.embed_p4 {
+        m.embed_off = engine.gguf_stream_q4_0_p4k4(f, gm, data_base, &tensors[emb_i], vocab_size, dim, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, $&q4_p4k4_cur) >>>
+    } else if plan.embed_q4 {
+        m.embed_off = gguf_stream_q4_0(f, gm, data_base, &tensors[emb_i], vocab_size, dim, $&m.q4_qs, $&m.q4_scales) >>>
+    } else {
+        m.embed_off = gguf_stream_matrix(f, gm, data_base, &tensors[emb_i], vocab_size, dim, $&m.weights, $&m.compact_weights) >>>
+    }
+
+    rf_i := find_gguf_tensor(&tensors, "rope_freqs.weight")
+    if rf_i >= 0 {
+        m.rope_freqs_full = gguf_stream_f32_slice(f, gm, data_base, &tensors[rf_i], tensors[rf_i].n_elems) >>>
+    }
+    if n_embd_ple > 0 {
+        ple_total := n_layers * n_embd_ple
+        pte_i := find_gguf_tensor(&tensors, "per_layer_token_embd.weight")
+        pmp_i := find_gguf_tensor(&tensors, "per_layer_model_proj.weight")
+        ppn_i := find_gguf_tensor(&tensors, "per_layer_proj_norm.weight")
+        if pte_i < 0 || pmp_i < 0 || ppn_i < 0 {
+            >> errors.new("missing gemma4 per-layer embedding tensors in gguf")
+        }
+        m.ple_tok_embd_off = gguf_stream_matrix(f, gm, data_base, &tensors[pte_i], vocab_size, ple_total, $&m.weights, $&m.compact_weights) >>>
+        m.ple_model_proj_off = gguf_stream_matrix(f, gm, data_base, &tensors[pmp_i], ple_total, dim, $&m.weights, $&m.compact_weights) >>>
+        m.ple_proj_norm = gguf_stream_f32_slice(f, gm, data_base, &tensors[ppn_i], n_embd_ple) >>>
+    }
+
+    for l in 0:n_layers {
+        prefix := "blk." + str(l) + "."
+        an_i := find_gguf_tensor(&tensors, prefix + "attn_norm.weight")
+        ssm_in_i := find_gguf_tensor(&tensors, prefix + "ssm_in.weight")
+        if ssm_in_i >= 0 {
+            _ := gguf_load_layer_mamba(f, gm, data_base, &tensors, &prefix, l, an_i, ssm_in_i, $&q4_p4k4_cur, $&q8_p4k4_cur, $&m) >>>
+            ->
+        }
+        m.mamba_layer.push(false)
+        m.ssm_in_off.push(0)
+        m.ssm_in_qmode.push(0)
+        m.ssm_conv1d_w.push([]f32{})
+        m.ssm_conv1d_b.push([]f32{})
+        m.ssm_x_off.push(0)
+        m.ssm_x_qmode.push(0)
+        m.ssm_dt_off.push(0)
+        m.ssm_dt_qmode.push(0)
+        m.ssm_dt_b.push([]f32{})
+        m.ssm_a.push([]f32{})
+        m.ssm_d.push([]f32{})
+        m.ssm_out_off.push(0)
+        m.ssm_out_qmode.push(0)
+
+        fn_i := find_gguf_tensor(&tensors, prefix + "ffn_norm.weight")
+        wq_i := find_gguf_tensor(&tensors, prefix + "attn_q.weight")
+        wk_i := find_gguf_tensor(&tensors, prefix + "attn_k.weight")
+        wv_i := find_gguf_tensor(&tensors, prefix + "attn_v.weight")
+        wo_i := find_gguf_tensor(&tensors, prefix + "attn_output.weight")
+        qa_i := find_gguf_tensor(&tensors, prefix + "attn_q_a.weight")
+        qan_i := find_gguf_tensor(&tensors, prefix + "attn_q_a_norm.weight")
+        qb_i := find_gguf_tensor(&tensors, prefix + "attn_q_b.weight")
+        kva_i := find_gguf_tensor(&tensors, prefix + "attn_kv_a_mqa.weight")
+        kvan_i := find_gguf_tensor(&tensors, prefix + "attn_kv_a_norm.weight")
+        kvb_i := find_gguf_tensor(&tensors, prefix + "attn_kv_b.weight")
+        w1_i := find_gguf_tensor(&tensors, prefix + "ffn_gate.weight")
+        w3_i := find_gguf_tensor(&tensors, prefix + "ffn_up.weight")
+        w2_i := find_gguf_tensor(&tensors, prefix + "ffn_down.weight")
+        gi_i := find_gguf_tensor(&tensors, prefix + "ffn_gate_inp.weight")
+        layer_moe := exp_count > 0 && gi_i >= 0
+        $hd_l := head_dim
+        $n_kvh_l := n_kv_heads
+        $q_dim_l := q_dim_base
+        if q_dim_l <= 0 { q_dim_l = dim }
+        $kv_dim_l := kv_dim
+        $hidden_l := hidden_dim
+        if is_gemma4 {
+            hd_l = m.cfg.layer_head_dim[l]
+            n_kvh_l = m.cfg.layer_n_kv_heads[l]
+            q_dim_l = n_heads * hd_l
+            kv_dim_l = n_kvh_l * hd_l
+            hidden_l = m.cfg.layer_hidden_dim[l]
+        }
+        has_kv_l := !is_gemma4 || l < n_kv_layers
+        if an_i < 0 || fn_i < 0 || wo_i < 0 {
+            >> errors.new("missing gguf norm/output tensor in layer " + str(l))
+        }
+        if plan.is_mla {
+            if kva_i < 0 || kvan_i < 0 || kvb_i < 0 || (wq_i < 0 && (qa_i < 0 || qan_i < 0 || qb_i < 0)) {
+                >> errors.new("missing gguf MLA attention tensor in layer " + str(l))
+            }
+        } else if is_gemma4 {
+            if wq_i < 0 || (has_kv_l && wk_i < 0) {
+                >> errors.new("missing gemma4 attention tensor in layer " + str(l))
+            }
+        } else if wq_i < 0 || wk_i < 0 || wv_i < 0 {
+            >> errors.new("missing gguf attention tensor in layer " + str(l))
+        }
+        if !layer_moe && (w1_i < 0 || w3_i < 0 || w2_i < 0) {
+            >> errors.new("missing gguf ffn tensor in layer " + str(l))
+        }
+        _ := gguf_load_layer_norms_and_biases(f, gm, data_base, &tensors, &prefix, l, an_i, fn_i, hd_l, q_dim_l, kv_dim_l, has_kv_l, $&m) >>>
+        if plan.is_mla {
+            _ := gguf_load_layer_mla(f, gm, data_base, &tensors, qa_i, qan_i, qb_i, wq_i, kva_i, kvan_i, kvb_i, wo_i, $&q4_p4k4_cur, $&q8_p4k4_cur, $&m) >>>
+        } else {
+            _ := gguf_load_layer_attn(f, gm, data_base, &tensors, l, wq_i, wk_i, wv_i, wo_i, q_dim_l, kv_dim_l, has_kv_l, $&q4_p4k4_cur, $&q8_p4k4_cur, $&m) >>>
+        }
+        if layer_moe {
+            _ := gguf_load_layer_moe(f, gm, data_base, &tensors, &prefix, l, gi_i, $&q4_p4k4_cur, $&q8_p4k4_cur, $&m) >>>
+        } else {
+            _ := gguf_load_layer_ffn(f, gm, data_base, &tensors, w1_i, w3_i, w2_i, hidden_l, $&q4_p4k4_cur, $&q8_p4k4_cur, $&m) >>>
+        }
+        _ := gguf_load_layer_ple(f, gm, data_base, &tensors, &prefix, l, $&m) >>>
+    }
+
+    onorm_i := find_gguf_tensor(&tensors, "output_norm.weight")
+    if onorm_i < 0 { >> errors.new("missing output_norm.weight") }
+    m.final_norm = gguf_stream_f32_slice(f, gm, data_base, &tensors[onorm_i], dim) >>>
+
+    m.lm_head_off = m.embed_off
+    out_i := plan.out_i
+    if out_i >= 0 {
+        if plan.lm_head_q4 {
+            if plan.lm_head_p4 {
+                m.lm_head_off = engine.gguf_stream_q4_0_p4k4(f, gm, data_base, &tensors[out_i], vocab_size, dim, $&m.q4_p4k4_qs, $&m.q4_p4k4_scales, $&q4_p4k4_cur) >>>
+            } else {
+                m.lm_head_off = gguf_stream_q4_0(f, gm, data_base, &tensors[out_i], vocab_size, dim, $&m.q4_qs, $&m.q4_scales) >>>
+            }
+        } else if plan.lm_head_q8 {
+            if plan.lm_head_p4 {
+                m.lm_head_off = engine.gguf_stream_q8_0_p4k4(f, gm, data_base, &tensors[out_i], vocab_size, dim, $&m.q8_p4k4_qs, $&m.q8_p4k4_scales, $&q8_p4k4_cur) >>>
+            } else {
+                m.lm_head_off = gguf_stream_q8_0(f, gm, data_base, &tensors[out_i], vocab_size, dim, $&m.q8_qs, $&m.q8_scales) >>>
+            }
+        } else {
+            m.lm_head_off = gguf_stream_matrix(f, gm, data_base, &tensors[out_i], vocab_size, dim, $&m.weights, $&m.compact_weights) >>>
+        }
+    }
+
+    mcore.build_rope_tables_with_freqs(rope_dim, max_seq_len, rope_theta, rope_freq_scale, rope_scaling_type, rope_yarn_orig_ctx, rope_yarn_beta_fast, rope_yarn_beta_slow, rope_yarn_attn_factor, &m.rope_freqs_full, $&m.rope_cos, $&m.rope_sin)
+    if is_gemma4 {
+        empty_ff := []f32{}
+        mcore.build_rope_tables_with_freqs(rope_dim_swa, max_seq_len, rope_theta_swa, rope_freq_scale, "", 0, 32.0, 1.0, 0.0, &empty_ff, $&m.rope_cos_swa, $&m.rope_sin_swa)
+    }
+
+    $eos_ids := []int{}
+    mcore.push_unique_id($&eos_ids, eos_token_id)
+    mcore.push_unique_id($&eos_ids, vocab_map.get_or("<|im_end|>", -1))
+    mcore.push_unique_id($&eos_ids, vocab_map.get_or("<|eot_id|>", -1))
+    mcore.push_unique_id($&eos_ids, vocab_map.get_or("<end_of_turn>", -1))
+    mcore.push_unique_id($&eos_ids, vocab_map.get_or("<turn|>", -1))
+    m.eos_ids = eos_ids
+    m.chat_template_kind = tokenizer.detect_chat_template_kind(&m.cfg, &vocab_map)
+    m.vocab = vocab
+    m.vocab_map = vocab_map
+    m.bpe_merges = bpe_merges
+    << m
+}
+

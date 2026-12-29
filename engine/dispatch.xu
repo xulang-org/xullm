@@ -1,0 +1,1163 @@
+@engine
+
+#common
+#errors
+#ffi
+#math
+#mcore
+#mt
+#sync/pool as sync_pool
+#tensor
+
+pub fn load_compact_matrix_row(m &mcore.Model, mat_off int, row int, cols int, dst $&[]f32, dst_off int) int {
+    if mat_off < 0 {
+        index := -1 - mat_off
+        kind := m.compact_weights.kinds[index]
+        if kind == common.COMPACT_IQ3_S {
+            if cols <= 0 || cols % tensor.QK_K != 0 { >> errors.new("IQ3_S row cols must be divisible by 256") }
+            start := m.compact_weights.raw_starts[index]
+            nb := cols / tensor.QK_K
+            row_bytes := nb * mt.IQ3_S_BYTES
+            row_start := start + row * row_bytes
+            unsafe {
+                $gp := m.mt.iq3s_grid
+                $alloced := false
+                if ffi.is_null(gp) {
+                    gp = ffi.calloc(512 * 4)
+                    mt.fill_iq3s_grid(gp)
+                    alloced = true
+                }
+                base_p := mcore.compact_base_ptr(&m.compact_weights, index)
+                row_p := ffi.offset(base_p, row_start)
+                dst_p := ffi.f32_mut_ptr(dst)
+                for b in 0:nb {
+                    mt.dequant_iq3_s_block_raw(ffi.offset(row_p, b * mt.IQ3_S_BYTES), gp, ffi.offset(dst_p, (dst_off + b * tensor.QK_K) * 4))
+                }
+                if alloced { ffi.free(gp) }
+            }
+            << 0
+        }
+        if kind == common.COMPACT_Q2_K || kind == common.COMPACT_Q3_K || kind == common.COMPACT_Q4_K || kind == common.COMPACT_Q5_K || kind == common.COMPACT_Q6_K {
+            if cols % tensor.QK_K != 0 { >> errors.new("K-quant embedding dim must be divisible by 256") }
+            start := m.compact_weights.raw_starts[index]
+            nb := cols / tensor.QK_K
+            $blk_bytes := tensor.Q4_K_BYTES
+            if kind == common.COMPACT_Q2_K { blk_bytes = tensor.Q2_K_BYTES }
+            else if kind == common.COMPACT_Q3_K { blk_bytes = tensor.Q3_K_BYTES }
+            else if kind == common.COMPACT_Q5_K { blk_bytes = tensor.Q5_K_BYTES }
+            else if kind == common.COMPACT_Q6_K { blk_bytes = tensor.Q6_K_BYTES }
+            row_start := start + row * nb * blk_bytes
+            $tmp := []f32{}
+            tmp.reserve(cols)
+            if m.compact_weights.raw_map_idx[index] >= 0 {
+                row_s := mcore.compact_slice_str(&m.compact_weights, index, row_start, nb * blk_bytes) >>>
+                for b in 0:nb {
+                    boff := b * blk_bytes
+                    if kind == common.COMPACT_Q2_K {
+                        blk := tensor.read_q2_k(&row_s, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else if kind == common.COMPACT_Q3_K {
+                        blk := tensor.read_q3_k(&row_s, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else if kind == common.COMPACT_Q4_K {
+                        blk := tensor.read_q4_k(&row_s, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else if kind == common.COMPACT_Q5_K {
+                        blk := tensor.read_q5_k(&row_s, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else {
+                        blk := tensor.read_q6_k(&row_s, boff) >>>
+                        blk.append_f32($&tmp)
+                    }
+                }
+            } else {
+                for b in 0:nb {
+                    boff := row_start + b * blk_bytes
+                    if kind == common.COMPACT_Q2_K {
+                        blk := tensor.read_q2_k(&m.compact_weights.data, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else if kind == common.COMPACT_Q3_K {
+                        blk := tensor.read_q3_k(&m.compact_weights.data, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else if kind == common.COMPACT_Q4_K {
+                        blk := tensor.read_q4_k(&m.compact_weights.data, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else if kind == common.COMPACT_Q5_K {
+                        blk := tensor.read_q5_k(&m.compact_weights.data, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else {
+                        blk := tensor.read_q6_k(&m.compact_weights.data, boff) >>>
+                        blk.append_f32($&tmp)
+                    }
+                }
+            }
+            for i in 0:cols { dst[dst_off + i] = tmp[i] }
+            << 0
+        }
+        if kind == common.COMPACT_Q4_1 || kind == common.COMPACT_Q5_0 || kind == common.COMPACT_Q5_1 || kind == common.COMPACT_Q8_0 {
+            if cols % tensor.GGML_BLOCK_VALUES != 0 { >> errors.new("quantized embedding dim must be divisible by 32") }
+            start := m.compact_weights.raw_starts[index]
+            nb := cols / tensor.GGML_BLOCK_VALUES
+            $blk_bytes := tensor.Q5_0_BYTES
+            if kind == common.COMPACT_Q4_1 { blk_bytes = tensor.Q4_1_BYTES }
+            else if kind == common.COMPACT_Q5_1 { blk_bytes = tensor.Q5_1_BYTES }
+            else if kind == common.COMPACT_Q8_0 { blk_bytes = tensor.Q8_0_BYTES }
+            row_start := start + row * nb * blk_bytes
+            $tmp := []f32{}
+            tmp.reserve(cols)
+            if m.compact_weights.raw_map_idx[index] >= 0 {
+                row_s := mcore.compact_slice_str(&m.compact_weights, index, row_start, nb * blk_bytes) >>>
+                for b in 0:nb {
+                    boff := b * blk_bytes
+                    if kind == common.COMPACT_Q4_1 {
+                        blk := tensor.read_q4_1(&row_s, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else if kind == common.COMPACT_Q5_0 {
+                        blk := tensor.read_q5_0(&row_s, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else if kind == common.COMPACT_Q5_1 {
+                        blk := tensor.read_q5_1(&row_s, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else {
+                        blk := tensor.read_q8_0(&row_s, boff) >>>
+                        blk.append_f32($&tmp)
+                    }
+                }
+            } else {
+                for b in 0:nb {
+                    boff := row_start + b * blk_bytes
+                    if kind == common.COMPACT_Q4_1 {
+                        blk := tensor.read_q4_1(&m.compact_weights.data, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else if kind == common.COMPACT_Q5_0 {
+                        blk := tensor.read_q5_0(&m.compact_weights.data, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else if kind == common.COMPACT_Q5_1 {
+                        blk := tensor.read_q5_1(&m.compact_weights.data, boff) >>>
+                        blk.append_f32($&tmp)
+                    } else {
+                        blk := tensor.read_q8_0(&m.compact_weights.data, boff) >>>
+                        blk.append_f32($&tmp)
+                    }
+                }
+            }
+            for i in 0:cols { dst[dst_off + i] = tmp[i] }
+            << 0
+        }
+        view := &m.compact_weights.views[index]
+        if m.compact_weights.raw_map_idx[index] >= 0 {
+            eb := view.dtype().element_bytes()
+            row_bytes := cols * eb
+            off := m.compact_weights.raw_starts[index] + row * row_bytes
+            row_s := mcore.compact_slice_str(&m.compact_weights, index, off, row_bytes) >>>
+            rshape := [cols]
+            rview := tensor.contiguous_view(view.dtype(), &rshape, 0, row_bytes) >>>
+            _ := rview.copy_f32(&row_s, 0, cols, dst, dst_off) >>>
+        } else {
+            _ := view.copy_f32(&m.compact_weights.data, row * cols, cols, dst, dst_off) >>>
+        }
+        << 0
+    }
+    base := mat_off + row * cols
+    for i in 0:cols {
+        dst[dst_off + i] = m.weights[base + i]
+    }
+    << 0
+}
+
+pub fn load_embed_raw_row(m &mcore.Model, token int, dst $&[]f32, dst_off int) int {
+    dim := m.cfg.dim
+    if m.embed_off < 0 {
+        << load_compact_matrix_row(m, m.embed_off, token, dim, dst, dst_off) >>>
+    }
+    if m.embed_p4 {
+        nb := dim / 32
+        rg := token / 4
+        r4 := token % 4
+        g_off := m.embed_off + rg * nb
+        for b in 0:nb {
+            gb := g_off + b
+            d := math.float16_to_f32(int(m.q4_p4k4_scales[gb * 4 + r4]))
+            qb := gb * 64 + r4 * 4
+            ob := dst_off + b * 32
+            for j in 0:16 {
+                bv := int(m.q4_p4k4_qs[qb + (j >> 2) * 16 + (j & 3)]) ^ 136
+                q0 := (bv & 15) - 8
+                q1 := (bv >> 4) - 8
+                dst[ob + j] = f32(q0) * d
+                dst[ob + 16 + j] = f32(q1) * d
+            }
+        }
+        << 0
+    }
+    if m.embed_q4 {
+        nb := dim / 32
+        blk_off := m.embed_off + token * nb
+        q_off := blk_off * 16
+        for b in 0:nb {
+            d := m.q4_scales[blk_off + b]
+            qb := q_off + b * 16
+            ob := dst_off + b * 32
+            for j in 0:16 {
+                bv := int(m.q4_qs[qb + j])
+                q0 := (bv & 15) - 8
+                q1 := (bv >> 4) - 8
+                dst[ob + j] = f32(q0) * d
+                dst[ob + 16 + j] = f32(q1) * d
+            }
+        }
+        << 0
+    }
+    emb_off := m.embed_off + token * dim
+    for i in 0:dim {
+        dst[dst_off + i] = m.weights[emb_off + i]
+    }
+    << 0
+}
+
+pub fn load_embed_row(m &mcore.Model, token int, dst $&[]f32, dst_off int) int {
+    _ := load_embed_raw_row(m, token, dst, dst_off) >>>
+    s := m.cfg.embed_scale
+    if s != f32(1.0) {
+        dim := m.cfg.dim
+        for i in 0:dim {
+            dst[dst_off + i] = dst[dst_off + i] * s
+        }
+    }
+    << 0
+}
+
+pub fn is_compact_bf16(weights &mcore.CompactWeights, index int) bool {
+    if weights.kinds[index] != common.COMPACT_DENSE { << false }
+    dt := weights.views[index].dtype()
+    << dt.element_bytes() == 2 && dt.encode_bits(f32(1.0)) == 0x3f80
+}
+
+pub fn matmat_compact(weights &mcore.CompactWeights, mt_s &mt.MtScratch, index int, out $&[]f32, x &[]f32,
+                  batch int, rows int, cols int, use_q8k_act bool) int {
+    << matmat_compact_ex(weights, mt_s, index, out, x, batch, rows, cols, use_q8k_act, false) >>>
+}
+
+pub fn matmat_compact_ex(weights &mcore.CompactWeights, mt_s &mt.MtScratch, index int, out $&[]f32, x &[]f32,
+                     batch int, rows int, cols int, use_q8k_act bool, reuse_q8k bool) int {
+    kind := weights.kinds[index]
+    is_mapped := weights.raw_map_idx[index] >= 0
+    if kind == common.COMPACT_IQ3_S {
+        if cols <= 0 || cols % tensor.QK_K != 0 {
+            >> errors.new("IQ3_S columns must be divisible by 256")
+        }
+        start := weights.raw_starts[index]
+        nb := cols / tensor.QK_K
+        row_bytes := nb * mt.IQ3_S_BYTES
+        if rows * row_bytes > weights.raw_byte_lens[index] {
+            >> errors.new("compact IQ3_S matrix out of bounds")
+        }
+        unsafe {
+            $gp := mt_s.iq3s_grid
+            $alloced := false
+            if ffi.is_null(gp) {
+                gp = ffi.calloc(512 * 4)
+                mt.fill_iq3s_grid(gp)
+                alloced = true
+            }
+            w_p := mcore.compact_base_ptr(weights, index)
+            out_p := ffi.f32_mut_ptr(out)
+            x_p := ffi.f32_ptr(x)
+            mt.gemm_iq3s_f32_rows_raw(out_p, w_p, start, x_p, gp, 0, rows, rows, batch, nb)
+            if alloced { ffi.free(gp) }
+        }
+        << 0
+    }
+    if kind == common.COMPACT_Q2_K || kind == common.COMPACT_Q3_K || kind == common.COMPACT_Q4_K || kind == common.COMPACT_Q5_K || kind == common.COMPACT_Q6_K {
+        if cols <= 0 || cols % tensor.QK_K != 0 {
+            >> errors.new("K-quant columns must be divisible by 256")
+        }
+        start := weights.raw_starts[index]
+        nb := cols / tensor.QK_K
+        $blk_bytes := tensor.Q4_K_BYTES
+        if kind == common.COMPACT_Q2_K { blk_bytes = tensor.Q2_K_BYTES }
+        else if kind == common.COMPACT_Q3_K { blk_bytes = tensor.Q3_K_BYTES }
+        else if kind == common.COMPACT_Q5_K { blk_bytes = tensor.Q5_K_BYTES }
+        else if kind == common.COMPACT_Q6_K { blk_bytes = tensor.Q6_K_BYTES }
+        row_bytes := nb * blk_bytes
+        if use_q8k_act && (kind == common.COMPACT_Q4_K || kind == common.COMPACT_Q5_K || kind == common.COMPACT_Q6_K) &&
+           batch > 0 && rows * row_bytes <= weights.raw_byte_lens[index] &&
+           batch <= mt_s.q8k_cap_rows && cols <= mt_s.q8k_cap_cols &&
+           !ffi.is_null(mt_s.q8k_qs) && !ffi.is_null(mt_s.q8k_d) && !ffi.is_null(mt_s.q8k_bsums) {
+            unsafe {
+                w_p := mcore.compact_base_ptr(weights, index)
+                out_p := ffi.f32_mut_ptr(out)
+                x_p := ffi.f32_ptr(x)
+                if !reuse_q8k {
+                    mt.quantize_q8_k_range_raw(x_p, mt_s.q8k_qs, mt_s.q8k_d, mt_s.q8k_bsums, 0, batch, nb)
+                }
+                if kind == common.COMPACT_Q4_K {
+                    mt.gemm_q4k_q8k_rows_raw(out_p, w_p, start, mt_s.q8k_qs, mt_s.q8k_d, mt_s.q8k_bsums, 0, rows, rows, batch, nb)
+                } else if kind == common.COMPACT_Q5_K {
+                    mt.gemm_q5k_q8k_rows_raw(out_p, w_p, start, mt_s.q8k_qs, mt_s.q8k_d, mt_s.q8k_bsums, 0, rows, rows, batch, nb)
+                } else {
+                    mt.gemm_q6k_q8k_rows_raw(out_p, w_p, start, mt_s.q8k_qs, mt_s.q8k_d, 0, rows, rows, batch, nb)
+                }
+            }
+            << 0
+        }
+        if use_q8k_act {
+            $q8k_qs := common.alloc_i8_zeros(cols)
+            $q8k_d := common.alloc_zeros(nb)
+            $q8k_bsums := common.alloc_ints(nb * 16, 0)
+            for m in 0:batch {
+                x_off := m * cols
+                base := m * rows
+                _ := tensor.quantize_q8_k_row(x, x_off, $&q8k_qs, $&q8k_d, $&q8k_bsums, nb) >>>
+                if is_mapped {
+                    $rt := 0
+                    while rt < rows {
+                        $tr := rows - rt
+                        if tr > 128 { tr = 128 }
+                        tile := mcore.compact_slice_str(weights, index, start + rt * row_bytes, tr * row_bytes) >>>
+                        for r in 0:tr {
+                            row_start := r * row_bytes
+                            if kind == common.COMPACT_Q2_K {
+                                out[base + rt + r] = tensor.dot_q2_k_q8_k_row_f32(&tile, row_start, &q8k_qs, &q8k_d, &q8k_bsums, nb) >>>
+                            } else if kind == common.COMPACT_Q3_K {
+                                out[base + rt + r] = tensor.dot_q3_k_q8_k_row_f32(&tile, row_start, &q8k_qs, &q8k_d, nb) >>>
+                            } else if kind == common.COMPACT_Q4_K {
+                                out[base + rt + r] = tensor.dot_q4_k_q8_k_row_f32(&tile, row_start, &q8k_qs, &q8k_d, &q8k_bsums, nb) >>>
+                            } else if kind == common.COMPACT_Q5_K {
+                                out[base + rt + r] = tensor.dot_q5_k_q8_k_row_f32(&tile, row_start, &q8k_qs, &q8k_d, &q8k_bsums, nb) >>>
+                            } else {
+                                out[base + rt + r] = tensor.dot_q6_k_q8_k_row_f32(&tile, row_start, &q8k_qs, &q8k_d, nb) >>>
+                            }
+                        }
+                        rt += tr
+                    }
+                } else {
+                    for r in 0:rows {
+                        row_start := start + r * row_bytes
+                        if kind == common.COMPACT_Q2_K {
+                            out[base + r] = tensor.dot_q2_k_q8_k_row_f32(&weights.data, row_start, &q8k_qs, &q8k_d, &q8k_bsums, nb) >>>
+                        } else if kind == common.COMPACT_Q3_K {
+                            out[base + r] = tensor.dot_q3_k_q8_k_row_f32(&weights.data, row_start, &q8k_qs, &q8k_d, nb) >>>
+                        } else if kind == common.COMPACT_Q4_K {
+                            out[base + r] = tensor.dot_q4_k_q8_k_row_f32(&weights.data, row_start, &q8k_qs, &q8k_d, &q8k_bsums, nb) >>>
+                        } else if kind == common.COMPACT_Q5_K {
+                            out[base + r] = tensor.dot_q5_k_q8_k_row_f32(&weights.data, row_start, &q8k_qs, &q8k_d, &q8k_bsums, nb) >>>
+                        } else {
+                            out[base + r] = tensor.dot_q6_k_q8_k_row_f32(&weights.data, row_start, &q8k_qs, &q8k_d, nb) >>>
+                        }
+                    }
+                }
+            }
+        } else if is_mapped {
+            $rt := 0
+            while rt < rows {
+                $tr := rows - rt
+                if tr > 128 { tr = 128 }
+                tile := mcore.compact_slice_str(weights, index, start + rt * row_bytes, tr * row_bytes) >>>
+                for m in 0:batch {
+                    x_off := m * cols
+                    base := m * rows + rt
+                    for r in 0:tr {
+                        row_start := r * row_bytes
+                        if kind == common.COMPACT_Q2_K {
+                            out[base + r] = tensor.dot_q2_k_row_f32(&tile, row_start, x, x_off, nb) >>>
+                        } else if kind == common.COMPACT_Q3_K {
+                            out[base + r] = tensor.dot_q3_k_row_f32(&tile, row_start, x, x_off, nb) >>>
+                        } else if kind == common.COMPACT_Q4_K {
+                            out[base + r] = tensor.dot_q4_k_row_f32(&tile, row_start, x, x_off, nb) >>>
+                        } else if kind == common.COMPACT_Q5_K {
+                            out[base + r] = tensor.dot_q5_k_row_f32(&tile, row_start, x, x_off, nb) >>>
+                        } else {
+                            out[base + r] = tensor.dot_q6_k_row_f32(&tile, row_start, x, x_off, nb) >>>
+                        }
+                    }
+                }
+                rt += tr
+            }
+        } else {
+            for m in 0:batch {
+                x_off := m * cols
+                base := m * rows
+                for r in 0:rows {
+                    row_start := start + r * row_bytes
+                    if kind == common.COMPACT_Q2_K {
+                        out[base + r] = tensor.dot_q2_k_row_f32(&weights.data, row_start, x, x_off, nb) >>>
+                    } else if kind == common.COMPACT_Q3_K {
+                        out[base + r] = tensor.dot_q3_k_row_f32(&weights.data, row_start, x, x_off, nb) >>>
+                    } else if kind == common.COMPACT_Q4_K {
+                        out[base + r] = tensor.dot_q4_k_row_f32(&weights.data, row_start, x, x_off, nb) >>>
+                    } else if kind == common.COMPACT_Q5_K {
+                        out[base + r] = tensor.dot_q5_k_row_f32(&weights.data, row_start, x, x_off, nb) >>>
+                    } else {
+                        out[base + r] = tensor.dot_q6_k_row_f32(&weights.data, row_start, x, x_off, nb) >>>
+                    }
+                }
+            }
+        }
+        << 0
+    }
+    if kind == common.COMPACT_Q4_1 || kind == common.COMPACT_Q5_0 || kind == common.COMPACT_Q5_1 || kind == common.COMPACT_Q8_0 {
+        if cols <= 0 || cols % tensor.GGML_BLOCK_VALUES != 0 {
+            >> errors.new("quantized columns must be divisible by 32")
+        }
+        start := weights.raw_starts[index]
+        nb := cols / tensor.GGML_BLOCK_VALUES
+        $blk_bytes := tensor.Q5_0_BYTES
+        if kind == common.COMPACT_Q4_1 { blk_bytes = tensor.Q4_1_BYTES }
+        else if kind == common.COMPACT_Q5_1 { blk_bytes = tensor.Q5_1_BYTES }
+        else if kind == common.COMPACT_Q8_0 { blk_bytes = tensor.Q8_0_BYTES }
+        row_bytes := nb * blk_bytes
+        if is_mapped {
+            $rt := 0
+            while rt < rows {
+                $tr := rows - rt
+                if tr > 128 { tr = 128 }
+                tile := mcore.compact_slice_str(weights, index, start + rt * row_bytes, tr * row_bytes) >>>
+                for m in 0:batch {
+                    x_off := m * cols
+                    base := m * rows + rt
+                    for r in 0:tr {
+                        row_start := r * row_bytes
+                        if kind == common.COMPACT_Q4_1 {
+                            out[base + r] = tensor.dot_q4_1_row_f32(&tile, row_start, x, x_off, nb) >>>
+                        } else if kind == common.COMPACT_Q5_0 {
+                            out[base + r] = tensor.dot_q5_0_row_f32(&tile, row_start, x, x_off, nb) >>>
+                        } else if kind == common.COMPACT_Q5_1 {
+                            out[base + r] = tensor.dot_q5_1_row_f32(&tile, row_start, x, x_off, nb) >>>
+                        } else {
+                            out[base + r] = tensor.dot_q8_0_row_f32(&tile, row_start, x, x_off, nb) >>>
+                        }
+                    }
+                }
+                rt += tr
+            }
+        } else {
+            for m in 0:batch {
+                x_off := m * cols
+                base := m * rows
+                for r in 0:rows {
+                    row_start := start + r * row_bytes
+                    if kind == common.COMPACT_Q4_1 {
+                        out[base + r] = tensor.dot_q4_1_row_f32(&weights.data, row_start, x, x_off, nb) >>>
+                    } else if kind == common.COMPACT_Q5_0 {
+                        out[base + r] = tensor.dot_q5_0_row_f32(&weights.data, row_start, x, x_off, nb) >>>
+                    } else if kind == common.COMPACT_Q5_1 {
+                        out[base + r] = tensor.dot_q5_1_row_f32(&weights.data, row_start, x, x_off, nb) >>>
+                    } else {
+                        out[base + r] = tensor.dot_q8_0_row_f32(&weights.data, row_start, x, x_off, nb) >>>
+                    }
+                }
+            }
+        }
+        << 0
+    }
+    if is_compact_bf16(weights, index) && batch > 0 && rows * cols * 2 <= weights.raw_byte_lens[index] {
+        start := weights.raw_starts[index]
+        unsafe {
+            w_p := mcore.compact_base_ptr(weights, index)
+            out_p := ffi.f32_mut_ptr(out)
+            x_p := ffi.f32_ptr(x)
+            mt.gemm_bf16_f32_rows_raw(out_p, w_p, start, x_p, 0, rows, rows, batch, cols)
+        }
+        << 0
+    }
+    view := &weights.views[index]
+    $row := common.alloc_zeros(cols)
+    if is_mapped {
+        eb := view.dtype().element_bytes()
+        row_bytes := cols * eb
+        start := weights.raw_starts[index]
+        $rt := 0
+        while rt < rows {
+            $tr := rows - rt
+            if tr > 128 { tr = 128 }
+            tile := mcore.compact_slice_str(weights, index, start + rt * row_bytes, tr * row_bytes) >>>
+            tshape := [tr * cols]
+            tview := tensor.contiguous_view(view.dtype(), &tshape, 0, tile.len) >>>
+            for r in 0:tr {
+                _ := tview.copy_f32(&tile, r * cols, cols, $&row, 0) >>>
+                for b in 0:batch {
+                    out[b * rows + rt + r] = mcore.dot_offset(x, b * cols, &row, 0, cols)
+                }
+            }
+            rt += tr
+        }
+    } else {
+        for r in 0:rows {
+            _ := view.copy_f32(&weights.data, r * cols, cols, $&row, 0) >>>
+            for b in 0:batch {
+                out[b * rows + r] = mcore.dot_offset(x, b * cols, &row, 0, cols)
+            }
+        }
+    }
+    << 0
+}
+
+pub fn worker_f32_gemm(ctx c_ptr, m0 int, m1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        w_p := ffi.read_ptr(ctx, 8)
+        x_p := ffi.read_ptr(ctx, 24)
+        cols := ffi.read_i64(ctx, 40)
+        rows := ffi.read_i64(ctx, 56)
+        tensor.raw_gemm4x4_f32(ffi.offset(out_p, m0 * rows * 4), w_p, ffi.offset(x_p, m0 * cols * 4), m1 - m0, rows, cols)
+    }
+}
+
+pub fn worker_q4_p4k4_gemm(ctx c_ptr, m0 int, m1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        qs_p := ffi.read_ptr(ctx, 8)
+        ws_p := ffi.read_ptr(ctx, 16)
+        xq_p := ffi.read_ptr(ctx, 24)
+        xs_p := ffi.read_ptr(ctx, 32)
+        nb := ffi.read_i64(ctx, 40)
+        rows := ffi.read_i64(ctx, 56)
+        tensor.raw_gemm4x8_q4_0_p4k4_signed_f16_q8_0(
+            ffi.offset(out_p, m0 * rows * 4), qs_p, ws_p,
+            ffi.offset(xq_p, m0 * nb * 32), ffi.offset(xs_p, m0 * nb * 4),
+            m1 - m0, rows / 4, nb
+        )
+    }
+}
+
+pub fn worker_q8_p4k4_gemm(ctx c_ptr, m0 int, m1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        qs_p := ffi.read_ptr(ctx, 8)
+        ws_p := ffi.read_ptr(ctx, 16)
+        xq_p := ffi.read_ptr(ctx, 24)
+        xs_p := ffi.read_ptr(ctx, 32)
+        nb := ffi.read_i64(ctx, 40)
+        rows := ffi.read_i64(ctx, 56)
+        tensor.raw_gemm4x8_q8_0_p4k4_f16_q8_0(
+            ffi.offset(out_p, m0 * rows * 4), qs_p, ws_p,
+            ffi.offset(xq_p, m0 * nb * 32), ffi.offset(xs_p, m0 * nb * 4),
+            m1 - m0, rows / 4, nb
+        )
+    }
+}
+
+pub fn is_compact_kquant(m &mcore.Model, off int) bool {
+    if off >= 0 { << false }
+    idx := -1 - off
+    if idx < 0 || idx >= m.compact_weights.kinds.len { << false }
+    kind := m.compact_weights.kinds[idx]
+    << kind == common.COMPACT_Q4_K || kind == common.COMPACT_Q5_K || kind == common.COMPACT_Q6_K
+}
+
+pub fn choose_row_step(rows int, n_threads int, base_step int) int {
+    $step := base_step
+    if n_threads > 1 && rows < step * n_threads {
+        step = ((rows / (n_threads * 2)) / 4) * 4
+    }
+    if step < 4 { step = 4 }
+    << step
+}
+
+pub fn parallel_compact_kquant(m &mcore.Model, idx int, out $&[]f32, x &[]f32,
+                           batch int, rows int, cols int, reuse_q8k bool) int {
+    kind := m.compact_weights.kinds[idx]
+    if cols <= 0 || cols % tensor.QK_K != 0 {
+        >> errors.new("K-quant columns must be divisible by 256")
+    }
+    start := m.compact_weights.raw_starts[idx]
+    nb := cols / tensor.QK_K
+    $blk_bytes := tensor.Q4_K_BYTES
+    if kind == common.COMPACT_Q5_K { blk_bytes = tensor.Q5_K_BYTES }
+    else if kind == common.COMPACT_Q6_K { blk_bytes = tensor.Q6_K_BYTES }
+    if rows * nb * blk_bytes > m.compact_weights.raw_byte_lens[idx] {
+        >> errors.new("compact K-quant matrix out of bounds")
+    }
+    use_mt_scratch := !ffi.is_null(m.mt.q8k_qs) && !ffi.is_null(m.mt.q8k_d) &&
+                      !ffi.is_null(m.mt.q8k_bsums) && batch <= m.mt.q8k_cap_rows &&
+                      cols <= m.mt.q8k_cap_cols
+    $qs_fb := []i8{}
+    $d_fb := []f32{}
+    $bs_fb := []int{}
+    $qs_p := m.mt.q8k_qs
+    $d_p := m.mt.q8k_d
+    $bs_p := m.mt.q8k_bsums
+    if !use_mt_scratch {
+        qs_fb = common.alloc_i8_zeros(batch * cols)
+        d_fb = common.alloc_zeros(batch * nb)
+        bs_fb = common.alloc_ints(batch * nb * 16, 0)
+        unsafe {
+            qs_p = ffi.i8_ptr(&qs_fb)
+            d_p = ffi.f32_ptr(&d_fb)
+            bs_p = ffi.int_ptr(&bs_fb)
+        }
+    }
+    unsafe {
+        ctx := m.pool.scratch()
+        if !(reuse_q8k && use_mt_scratch) {
+            x_p := ffi.f32_ptr(x)
+            if batch >= 4 && m.n_threads > 1 {
+                ffi.write_ptr(ctx, 0, x_p)
+                ffi.write_ptr(ctx, 8, qs_p)
+                ffi.write_ptr(ctx, 16, d_p)
+                ffi.write_ptr(ctx, 24, bs_p)
+                ffi.write_i64(ctx, 32, nb)
+                m.pool.parallel_for_raw(batch, 1, ctx, c_callback(mt.worker_quantize_q8_k_rows))
+            } else {
+                mt.quantize_q8_k_range_raw(x_p, qs_p, d_p, bs_p, 0, batch, nb)
+            }
+        }
+        out_base := ffi.f32_mut_ptr(out)
+        w_base := mcore.compact_base_ptr(&m.compact_weights, idx)
+        $wfn := c_callback(mt.worker_q4k_q8k_gemm_rows)
+        if kind == common.COMPACT_Q5_K { wfn = c_callback(mt.worker_q5k_q8k_gemm_rows) }
+        else if kind == common.COMPACT_Q6_K { wfn = c_callback(mt.worker_q6k_q8k_gemm_rows) }
+        $base_step := 64
+        if batch >= 4 { base_step = 32 }
+        step := choose_row_step(rows, m.n_threads, base_step)
+        ffi.write_ptr(ctx, 0, out_base)
+        ffi.write_ptr(ctx, 8, w_base)
+        ffi.write_ptr(ctx, 16, bs_p)
+        ffi.write_ptr(ctx, 24, qs_p)
+        ffi.write_ptr(ctx, 32, d_p)
+        ffi.write_i64(ctx, 40, nb)
+        ffi.write_i64(ctx, 48, start)
+        ffi.write_i64(ctx, 56, rows)
+        ffi.write_i64(ctx, 64, batch)
+        ffi.write_i64(ctx, 80, step)
+        atomic_store(ffi.offset(ctx, 448), 0)
+        m.pool.parallel_for_raw(m.n_threads, 1, ctx, wfn)
+    }
+    << 0
+}
+
+pub fn parallel_compact_iq3s(m &mcore.Model, idx int, out $&[]f32, x &[]f32, batch int, rows int, cols int) int {
+    if cols <= 0 || cols % tensor.QK_K != 0 {
+        >> errors.new("IQ3_S columns must be divisible by 256")
+    }
+    start := m.compact_weights.raw_starts[idx]
+    nb := cols / tensor.QK_K
+    if rows * nb * mt.IQ3_S_BYTES > m.compact_weights.raw_byte_lens[idx] {
+        >> errors.new("compact IQ3_S matrix out of bounds")
+    }
+    unsafe {
+        $gp := m.mt.iq3s_grid
+        $alloced := false
+        if ffi.is_null(gp) {
+            gp = ffi.calloc(512 * 4)
+            mt.fill_iq3s_grid(gp)
+            alloced = true
+        }
+        ctx := m.pool.scratch()
+        out_base := ffi.f32_mut_ptr(out)
+        w_base := mcore.compact_base_ptr(&m.compact_weights, idx)
+        x_base := ffi.f32_ptr(x)
+        $base_step := 64
+        if batch >= 4 { base_step = 32 }
+        step := choose_row_step(rows, m.n_threads, base_step)
+        ffi.write_ptr(ctx, 0, out_base)
+        ffi.write_ptr(ctx, 8, w_base)
+        ffi.write_ptr(ctx, 16, gp)
+        ffi.write_ptr(ctx, 24, x_base)
+        ffi.write_i64(ctx, 40, nb)
+        ffi.write_i64(ctx, 48, start)
+        ffi.write_i64(ctx, 56, rows)
+        ffi.write_i64(ctx, 64, batch)
+        ffi.write_i64(ctx, 80, step)
+        atomic_store(ffi.offset(ctx, 448), 0)
+        m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_iq3s_f32_gemm_rows))
+        if alloced { ffi.free(gp) }
+    }
+    << 0
+}
+
+pub fn parallel_compact_bf16(m &mcore.Model, idx int, out $&[]f32, x &[]f32, batch int, rows int, cols int) int {
+    start := m.compact_weights.raw_starts[idx]
+    if rows * cols * 2 > m.compact_weights.raw_byte_lens[idx] {
+        >> errors.new("compact BF16 matrix out of bounds")
+    }
+    unsafe {
+        ctx := m.pool.scratch()
+        out_base := ffi.f32_mut_ptr(out)
+        w_base := mcore.compact_base_ptr(&m.compact_weights, idx)
+        x_base := ffi.f32_ptr(x)
+        $base_step := 64
+        if batch >= 4 { base_step = 32 }
+        step := choose_row_step(rows, m.n_threads, base_step)
+        ffi.write_ptr(ctx, 0, out_base)
+        ffi.write_ptr(ctx, 8, w_base)
+        ffi.write_ptr(ctx, 24, x_base)
+        ffi.write_i64(ctx, 40, cols)
+        ffi.write_i64(ctx, 48, start)
+        ffi.write_i64(ctx, 56, rows)
+        ffi.write_i64(ctx, 64, batch)
+        ffi.write_i64(ctx, 80, step)
+        atomic_store(ffi.offset(ctx, 448), 0)
+        m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_bf16_f32_gemm_rows))
+    }
+    << 0
+}
+
+pub fn matvec_dispatch(m &mcore.Model, use_q4 bool, use_q8 bool, use_p4 bool, use_q8_act bool,
+                   out $&[]f32, x &[]f32, xq &[]i8, xs &[]f32,
+                   off int, rows int, cols int) int {
+    << matvec_dispatch_ex(m, use_q4, use_q8, use_p4, use_q8_act, out, x, xq, xs, off, rows, cols, false) >>>
+}
+
+pub fn matvec_dispatch_ex(m &mcore.Model, use_q4 bool, use_q8 bool, use_p4 bool, use_q8_act bool,
+                      out $&[]f32, x &[]f32, xq &[]i8, xs &[]f32,
+                      off int, rows int, cols int, reuse_q8k bool) int {
+    if m.n_threads > 1 && rows >= 64 && rows % 4 == 0 {
+        if off < 0 {
+            idx := -1 - off
+            kind := m.compact_weights.kinds[idx]
+            if kind == common.COMPACT_IQ3_S {
+                << parallel_compact_iq3s(m, idx, out, x, 1, rows, cols) >>>
+            } else if is_compact_bf16(&m.compact_weights, idx) {
+                << parallel_compact_bf16(m, idx, out, x, 1, rows, cols) >>>
+            } else if m.use_q8k_act && (kind == common.COMPACT_Q4_K || kind == common.COMPACT_Q5_K || kind == common.COMPACT_Q6_K) {
+                << parallel_compact_kquant(m, idx, out, x, 1, rows, cols, reuse_q8k) >>>
+            }
+        } else if use_q8 && use_q8_act && use_p4 && cols % 32 == 0 {
+            step := choose_row_step(rows, m.n_threads, 64)
+            unsafe {
+                ctx := m.pool.scratch()
+                ffi.write_ptr(ctx, 0, ffi.f32_mut_ptr(out))
+                ffi.write_ptr(ctx, 8, ffi.i8_ptr(&m.q8_p4k4_qs))
+                ffi.write_ptr(ctx, 16, ffi.u16_ptr(&m.q8_p4k4_scales))
+                ffi.write_ptr(ctx, 24, ffi.i8_ptr(xq))
+                ffi.write_ptr(ctx, 32, ffi.f32_ptr(xs))
+                ffi.write_i64(ctx, 40, cols / 32)
+                ffi.write_i64(ctx, 48, off)
+                ffi.write_i64(ctx, 56, rows)
+                ffi.write_i64(ctx, 80, step)
+                atomic_store(ffi.offset(ctx, 448), 0)
+                m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_q8_p4k4_rows))
+            }
+            << 0
+        } else if use_q4 && use_q8_act && use_p4 && cols % 32 == 0 {
+            step := choose_row_step(rows, m.n_threads, 64)
+            unsafe {
+                ctx := m.pool.scratch()
+                ffi.write_ptr(ctx, 0, ffi.f32_mut_ptr(out))
+                ffi.write_ptr(ctx, 8, ffi.bytes_ptr(&m.q4_p4k4_qs))
+                ffi.write_ptr(ctx, 16, ffi.u16_ptr(&m.q4_p4k4_scales))
+                ffi.write_ptr(ctx, 24, ffi.i8_ptr(xq))
+                ffi.write_ptr(ctx, 32, ffi.f32_ptr(xs))
+                ffi.write_i64(ctx, 40, cols / 32)
+                ffi.write_i64(ctx, 48, off)
+                ffi.write_i64(ctx, 56, rows)
+                ffi.write_i64(ctx, 80, step)
+                atomic_store(ffi.offset(ctx, 448), 0)
+                m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_q4_p4k4_rows))
+            }
+            << 0
+        } else if !use_q4 && !use_q8 {
+            step := choose_row_step(rows, m.n_threads, 64)
+            unsafe {
+                ctx := m.pool.scratch()
+                ffi.write_ptr(ctx, 0, ffi.f32_mut_ptr(out))
+                ffi.write_ptr(ctx, 8, ffi.f32_ptr(&m.weights))
+                ffi.write_ptr(ctx, 24, ffi.f32_ptr(x))
+                ffi.write_i64(ctx, 40, cols)
+                ffi.write_i64(ctx, 48, off)
+                ffi.write_i64(ctx, 56, rows)
+                ffi.write_i64(ctx, 80, step)
+                atomic_store(ffi.offset(ctx, 448), 0)
+                m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_f32_rows))
+            }
+            << 0
+        }
+    }
+    if off < 0 {
+        _ := matmat_compact_ex(&m.compact_weights, &m.mt, -1 - off, out, x, 1, rows, cols, m.use_q8k_act, reuse_q8k) >>>
+    } else if use_q8 {
+        if use_q8_act {
+            if use_p4 {
+                matvec_q8_0_p4k4_q8_0(out, &m.q8_p4k4_qs, &m.q8_p4k4_scales, off, xq, xs, rows, cols)
+            } else {
+                matvec_q8_0_q8_0(out, &m.q8_qs, &m.q8_scales, xq, xs, off, rows, cols)
+            }
+        } else {
+            matvec_q8_0_f32(out, x, &m.q8_qs, &m.q8_scales, off, rows, cols)
+        }
+    } else if use_q4 {
+        if use_q8_act {
+            if use_p4 {
+                matvec_q4_0_p4k4_q8_0(out, &m.q4_p4k4_qs, &m.q4_p4k4_scales, off, xq, xs, rows, cols)
+            } else {
+                matvec_q4_0_q8_0(out, &m.q4_qs, &m.q4_scales, xq, xs, off, rows, cols)
+            }
+        } else {
+            matvec_q4_0(out, x, &m.q4_qs, &m.q4_scales, off, rows, cols)
+        }
+    } else {
+        matvec(out, x, &m.weights, off, rows, cols)
+    }
+    << 0
+}
+
+pub fn matmat_dispatch(m &mcore.Model, use_q4 bool, use_q8 bool, use_p4 bool, use_q8_act bool,
+                   out $&[]f32, x &[]f32, xq &[]i8, xs &[]f32,
+                   off int, m_cnt int, rows int, cols int) int {
+    << matmat_dispatch_ex(m, use_q4, use_q8, use_p4, use_q8_act, out, x, xq, xs, off, m_cnt, rows, cols, false) >>>
+}
+
+pub fn matmat_dispatch_ex(m &mcore.Model, use_q4 bool, use_q8 bool, use_p4 bool, use_q8_act bool,
+                      out $&[]f32, x &[]f32, xq &[]i8, xs &[]f32,
+                      off int, m_cnt int, rows int, cols int, reuse_q8k bool) int {
+    if m.n_threads > 1 && rows >= 64 && rows % 4 == 0 && m_cnt > 0 {
+        if off < 0 {
+            idx := -1 - off
+            kind := m.compact_weights.kinds[idx]
+            if kind == common.COMPACT_IQ3_S {
+                << parallel_compact_iq3s(m, idx, out, x, m_cnt, rows, cols) >>>
+            } else if is_compact_bf16(&m.compact_weights, idx) {
+                << parallel_compact_bf16(m, idx, out, x, m_cnt, rows, cols) >>>
+            } else if m.use_q8k_act && (kind == common.COMPACT_Q4_K || kind == common.COMPACT_Q5_K || kind == common.COMPACT_Q6_K) {
+                << parallel_compact_kquant(m, idx, out, x, m_cnt, rows, cols, reuse_q8k) >>>
+            }
+        } else if use_q8 && use_q8_act && use_p4 && cols % 32 == 0 {
+            nb := cols / 32
+            step := choose_row_step(rows, m.n_threads, 64)
+            unsafe {
+                ctx := m.pool.scratch()
+                out_base := ffi.f32_mut_ptr(out)
+                xq_base := ffi.i8_ptr(xq)
+                xs_base := ffi.f32_ptr(xs)
+                if m_cnt > 1 && m_cnt * rows <= m.mt.gemm_tmp_floats && !ffi.is_null(m.mt.gemm_tmp) {
+                    ffi.write_ptr(ctx, 0, out_base)
+                    ffi.write_ptr(ctx, 8, ffi.i8_ptr(&m.q8_p4k4_qs))
+                    ffi.write_ptr(ctx, 16, ffi.u16_ptr(&m.q8_p4k4_scales))
+                    ffi.write_ptr(ctx, 24, xq_base)
+                    ffi.write_ptr(ctx, 32, xs_base)
+                    ffi.write_i64(ctx, 40, nb)
+                    ffi.write_i64(ctx, 48, off)
+                    ffi.write_i64(ctx, 56, rows)
+                    ffi.write_i64(ctx, 64, m_cnt)
+                    ffi.write_ptr(ctx, 72, m.mt.gemm_tmp)
+                    ffi.write_i64(ctx, 80, step)
+                    atomic_store(ffi.offset(ctx, 448), 0)
+                    m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_q8_p4k4_gemm_rows))
+                } else if m_cnt >= m.n_threads {
+                    $mg := 1
+                    if m_cnt >= 4 * m.n_threads { mg = 4 }
+                    ffi.write_ptr(ctx, 0, out_base)
+                    ffi.write_ptr(ctx, 8, ffi.offset(ffi.i8_ptr(&m.q8_p4k4_qs), off * 128))
+                    ffi.write_ptr(ctx, 16, ffi.offset(ffi.u16_ptr(&m.q8_p4k4_scales), off * 8))
+                    ffi.write_ptr(ctx, 24, xq_base)
+                    ffi.write_ptr(ctx, 32, xs_base)
+                    ffi.write_i64(ctx, 40, nb)
+                    ffi.write_i64(ctx, 56, rows)
+                    m.pool.parallel_for_raw(m_cnt, mg, ctx, c_callback(worker_q8_p4k4_gemm))
+                } else {
+                    ffi.write_ptr(ctx, 8, ffi.i8_ptr(&m.q8_p4k4_qs))
+                    ffi.write_ptr(ctx, 16, ffi.u16_ptr(&m.q8_p4k4_scales))
+                    ffi.write_i64(ctx, 40, nb)
+                    ffi.write_i64(ctx, 48, off)
+                    ffi.write_i64(ctx, 56, rows)
+                    ffi.write_i64(ctx, 80, step)
+                    wfn := c_callback(mt.worker_q8_p4k4_rows)
+                    for mi in 0:m_cnt {
+                        ffi.write_ptr(ctx, 0, ffi.offset(out_base, mi * rows * 4))
+                        ffi.write_ptr(ctx, 24, ffi.offset(xq_base, mi * nb * 32))
+                        ffi.write_ptr(ctx, 32, ffi.offset(xs_base, mi * nb * 4))
+                        atomic_store(ffi.offset(ctx, 448), 0)
+                        m.pool.parallel_for_raw(m.n_threads, 1, ctx, wfn)
+                    }
+                }
+            }
+            << 0
+        } else if use_q4 && use_q8_act && use_p4 && cols % 32 == 0 {
+            nb := cols / 32
+            step := choose_row_step(rows, m.n_threads, 64)
+            unsafe {
+                ctx := m.pool.scratch()
+                out_base := ffi.f32_mut_ptr(out)
+                xq_base := ffi.i8_ptr(xq)
+                xs_base := ffi.f32_ptr(xs)
+                if m_cnt > 1 && m_cnt * rows <= m.mt.gemm_tmp_floats && !ffi.is_null(m.mt.gemm_tmp) {
+                    ffi.write_ptr(ctx, 0, out_base)
+                    ffi.write_ptr(ctx, 8, ffi.bytes_ptr(&m.q4_p4k4_qs))
+                    ffi.write_ptr(ctx, 16, ffi.u16_ptr(&m.q4_p4k4_scales))
+                    ffi.write_ptr(ctx, 24, xq_base)
+                    ffi.write_ptr(ctx, 32, xs_base)
+                    ffi.write_i64(ctx, 40, nb)
+                    ffi.write_i64(ctx, 48, off)
+                    ffi.write_i64(ctx, 56, rows)
+                    ffi.write_i64(ctx, 64, m_cnt)
+                    ffi.write_ptr(ctx, 72, m.mt.gemm_tmp)
+                    ffi.write_i64(ctx, 80, step)
+                    atomic_store(ffi.offset(ctx, 448), 0)
+                    m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_q4_p4k4_gemm_rows))
+                } else if m_cnt >= m.n_threads {
+                    $mg := 1
+                    if m_cnt >= 4 * m.n_threads { mg = 4 }
+                    ffi.write_ptr(ctx, 0, out_base)
+                    ffi.write_ptr(ctx, 8, ffi.offset(ffi.bytes_ptr(&m.q4_p4k4_qs), off * 64))
+                    ffi.write_ptr(ctx, 16, ffi.offset(ffi.u16_ptr(&m.q4_p4k4_scales), off * 8))
+                    ffi.write_ptr(ctx, 24, xq_base)
+                    ffi.write_ptr(ctx, 32, xs_base)
+                    ffi.write_i64(ctx, 40, nb)
+                    ffi.write_i64(ctx, 56, rows)
+                    m.pool.parallel_for_raw(m_cnt, mg, ctx, c_callback(worker_q4_p4k4_gemm))
+                } else {
+                    ffi.write_ptr(ctx, 8, ffi.bytes_ptr(&m.q4_p4k4_qs))
+                    ffi.write_ptr(ctx, 16, ffi.u16_ptr(&m.q4_p4k4_scales))
+                    ffi.write_i64(ctx, 40, nb)
+                    ffi.write_i64(ctx, 48, off)
+                    ffi.write_i64(ctx, 56, rows)
+                    ffi.write_i64(ctx, 80, step)
+                    wfn := c_callback(mt.worker_q4_p4k4_rows)
+                    for mi in 0:m_cnt {
+                        ffi.write_ptr(ctx, 0, ffi.offset(out_base, mi * rows * 4))
+                        ffi.write_ptr(ctx, 24, ffi.offset(xq_base, mi * nb * 32))
+                        ffi.write_ptr(ctx, 32, ffi.offset(xs_base, mi * nb * 4))
+                        atomic_store(ffi.offset(ctx, 448), 0)
+                        m.pool.parallel_for_raw(m.n_threads, 1, ctx, wfn)
+                    }
+                }
+            }
+            << 0
+        } else if !use_q4 && !use_q8 {
+            step := choose_row_step(rows, m.n_threads, 32)
+            unsafe {
+                ctx := m.pool.scratch()
+                out_base := ffi.f32_mut_ptr(out)
+                x_base := ffi.f32_ptr(x)
+                if m_cnt > 1 && m_cnt * rows <= m.mt.gemm_tmp_floats && !ffi.is_null(m.mt.gemm_tmp) {
+                    ffi.write_ptr(ctx, 0, out_base)
+                    ffi.write_ptr(ctx, 8, ffi.f32_ptr(&m.weights))
+                    ffi.write_ptr(ctx, 24, x_base)
+                    ffi.write_i64(ctx, 40, cols)
+                    ffi.write_i64(ctx, 48, off)
+                    ffi.write_i64(ctx, 56, rows)
+                    ffi.write_i64(ctx, 64, m_cnt)
+                    ffi.write_ptr(ctx, 72, m.mt.gemm_tmp)
+                    ffi.write_i64(ctx, 80, step)
+                    atomic_store(ffi.offset(ctx, 448), 0)
+                    m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_f32_gemm_rows))
+                } else if m_cnt >= m.n_threads {
+                    $mg := 1
+                    if m_cnt >= 4 * m.n_threads { mg = 4 }
+                    ffi.write_ptr(ctx, 0, out_base)
+                    ffi.write_ptr(ctx, 8, ffi.offset(ffi.f32_ptr(&m.weights), off * 4))
+                    ffi.write_ptr(ctx, 24, x_base)
+                    ffi.write_i64(ctx, 40, cols)
+                    ffi.write_i64(ctx, 56, rows)
+                    m.pool.parallel_for_raw(m_cnt, mg, ctx, c_callback(worker_f32_gemm))
+                } else {
+                    ffi.write_ptr(ctx, 8, ffi.f32_ptr(&m.weights))
+                    ffi.write_i64(ctx, 40, cols)
+                    ffi.write_i64(ctx, 48, off)
+                    ffi.write_i64(ctx, 56, rows)
+                    ffi.write_i64(ctx, 80, step)
+                    wfn := c_callback(mt.worker_f32_rows)
+                    for mi in 0:m_cnt {
+                        ffi.write_ptr(ctx, 0, ffi.offset(out_base, mi * rows * 4))
+                        ffi.write_ptr(ctx, 24, ffi.offset(x_base, mi * cols * 4))
+                        atomic_store(ffi.offset(ctx, 448), 0)
+                        m.pool.parallel_for_raw(m.n_threads, 1, ctx, wfn)
+                    }
+                }
+            }
+            << 0
+        }
+    }
+    if off < 0 {
+        _ := matmat_compact_ex(&m.compact_weights, &m.mt, -1 - off, out, x, m_cnt, rows, cols, m.use_q8k_act, reuse_q8k) >>>
+    } else if use_q8 {
+        if use_q8_act {
+            if use_p4 {
+                matmat_q8_0_p4k4_q8_0(out, &m.q8_p4k4_qs, &m.q8_p4k4_scales, off, xq, xs, m_cnt, rows, cols)
+            } else {
+                matmat_q8_0_q8_0(out, &m.q8_qs, &m.q8_scales, xq, xs, off, m_cnt, rows, cols)
+            }
+        } else {
+            matmat_q8_0_f32(out, x, &m.q8_qs, &m.q8_scales, off, m_cnt, rows, cols)
+        }
+    } else if use_q4 {
+        if use_q8_act {
+            if use_p4 {
+                matmat_q4_0_p4k4_q8_0(out, &m.q4_p4k4_qs, &m.q4_p4k4_scales, off, xq, xs, m_cnt, rows, cols)
+            } else {
+                matmat_q4_0_q8_0(out, &m.q4_qs, &m.q4_scales, xq, xs, off, m_cnt, rows, cols)
+            }
+        } else {
+            matmat_q4_0(out, x, &m.q4_qs, &m.q4_scales, off, m_cnt, rows, cols)
+        }
+    } else {
+        matmat_f32(out, x, &m.weights, off, m_cnt, rows, cols)
+    }
+    << 0
+}
+
+pub fn attention_head(kv &mcore.PagedKvCache, q &[]f32, xb $&[]f32, scores $&[]f32, q_off int, kv_head_off int,
+                  bt_slot_off int, layer_off int, t0_pb int, pos int, head_dim int, inv_sqrt_d f32,
+                  sliding_window int, attn_softcap f64) {
+    one_f32 := f32(1.0)
+    $win_start := 0
+    if sliding_window > 0 && pos >= sliding_window {
+        win_start = pos - sliding_window + 1
+    }
+    arch := xu_target_arch()
+    if win_start == 0 && attn_softcap <= 0.0 && kv.storage_width == 4 && (arch == mcore.ARCH_ARM64 || arch == mcore.ARCH_X64) &&
+       head_dim > 0 && (head_dim % 4) == 0 && pos >= 4 && pos < scores.len {
+        attention_scores_paged(q, &kv.k_blocks, &kv.block_tables, scores, q_off,
+                               bt_slot_off, kv.block_stride, layer_off + kv_head_off, kv.kv_dim, head_dim, pos + 1)
+        softmax_scaled(scores, pos + 1, inv_sqrt_d)
+        attn_vsum_paged(xb, scores, &kv.v_blocks, &kv.block_tables, q_off,
+                        bt_slot_off, kv.block_stride, layer_off + kv_head_off, kv.kv_dim, head_dim, pos + 1)
+        <<
+    }
+    $w0_pb := t0_pb
+    $w0_in := 0
+    if win_start > 0 {
+        w0_pb = kv.block_tables[bt_slot_off + (win_start / mcore.KV_BLOCK_SIZE)]
+        w0_in = win_start % mcore.KV_BLOCK_SIZE
+    }
+    k0_off := w0_pb * kv.block_stride + layer_off + kv_head_off + w0_in * kv.kv_dim
+    score0 := mcore.kv_key_dot(kv, k0_off, q, q_off, head_dim)
+    $m_val := softcap_attn_score(score0, inv_sqrt_d, attn_softcap)
+    $l_val := 1.0
+    for d in 0:head_dim {
+        xb[q_off + d] = mcore.kv_value_at(kv, k0_off + d)
+    }
+    // Initial window token seeds the online softmax. Visit remaining keys in order.
+    $first := win_start + 1
+    while first <= pos {
+        page := first / mcore.KV_BLOCK_SIZE
+        in_page := first % mcore.KV_BLOCK_SIZE
+        $count := mcore.KV_BLOCK_SIZE - in_page
+        remaining := pos - first + 1
+        if count > remaining { count = remaining }
+        pb := kv.block_tables[bt_slot_off + page]
+        base := pb * kv.block_stride + layer_off + kv_head_off + in_page * kv.kv_dim
+        for i in 0:count {
+            kv_t_off := base + i * kv.kv_dim
+            raw_score := mcore.kv_key_dot(kv, kv_t_off, q, q_off, head_dim)
+            score := softcap_attn_score(raw_score, inv_sqrt_d, attn_softcap)
+            if score > m_val {
+                alpha := f32(common.fast_exp_neg(m_val - score))
+                for d in 0:head_dim {
+                    xb[q_off + d] = xb[q_off + d] * alpha
+                }
+                l_val = l_val * f64(alpha) + 1.0
+                m_val = score
+                mcore.kv_add_values(kv, kv_t_off, xb, q_off, one_f32, head_dim)
+            } else {
+                w := f32(common.fast_exp_neg(score - m_val))
+                l_val = l_val + f64(w)
+                mcore.kv_add_values(kv, kv_t_off, xb, q_off, w, head_dim)
+            }
+        }
+        first += count
+    }
+    inv_l := f32(1.0 / l_val)
+    for d in 0:head_dim {
+        xb[q_off + d] = xb[q_off + d] * inv_l
+    }
+}
+
+pub fn attention_dispatch_decode(m &mcore.Model, kv &mcore.PagedKvCache, q &[]f32, xb $&[]f32,
+                             bt_slot_off int, pos int, layer_off int, q_dim int,
+                             head_dim int, inv_sqrt_d f32) bool {
+    cfg := &m.cfg
+    if m.n_threads <= 1 || cfg.is_gemma4 || cfg.n_heads < m.n_threads || kv.storage_width != 4 ||
+       cfg.sliding_window != 0 || cfg.attn_logit_softcap > 0.0 ||
+       head_dim <= 0 || head_dim % 4 != 0 || m.is_mla ||
+       ffi.is_null(m.mt.attn_scores) || cfg.n_heads > m.mt.attn_scores_heads ||
+       pos < 511 || pos >= m.mt.attn_scores_stride {
+        << false
+    }
+    kv_mul := cfg.n_heads / cfg.n_kv_heads
+    unsafe {
+        ctx := m.pool.scratch()
+        ffi.write_ptr(ctx, 0, ffi.f32_ptr(q))
+        ffi.write_ptr(ctx, 8, ffi.f32_mut_ptr(xb))
+        ffi.write_ptr(ctx, 16, ffi.f32_ptr(&kv.k_blocks))
+        ffi.write_ptr(ctx, 24, ffi.f32_ptr(&kv.v_blocks))
+        ffi.write_ptr(ctx, 32, ffi.int_ptr(&kv.block_tables))
+        ffi.write_ptr(ctx, 40, m.mt.attn_scores)
+        ffi.write_i64(ctx, 48, 1)
+        ffi.write_i64(ctx, 56, q_dim)
+        ffi.write_i64(ctx, 64, head_dim)
+        ffi.write_i64(ctx, 72, kv_mul)
+        ffi.write_i64(ctx, 80, layer_off)
+        ffi.write_i64(ctx, 88, kv.block_stride)
+        ffi.write_i64(ctx, 96, kv.kv_dim)
+        ffi.write_i64(ctx, 104, m.mt.attn_scores_stride)
+        ffi.write_f32(ctx, 112, inv_sqrt_d)
+        ffi.write_i32(ctx, 120, i32(pos))
+        ffi.write_i32(ctx, 248, i32(bt_slot_off))
+        ffi.write_i64(ctx, 384, cfg.n_heads)
+        atomic_store(ffi.offset(ctx, 448), 0)
+        m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_attn_f32_heads))
+    }
+    << true
+}
+
+pub fn attention_dispatch_rows(m &mcore.Model, kv &mcore.PagedKvCache, q &[]f32, xb $&[]f32,
+                           rows &[]mcore.ForwardRow, output_start int, output_count int,
+                           q_row_stride int, layer_off int, head_dim int, inv_sqrt_d f32) bool {
+    cfg := &m.cfg
+    if m.n_threads <= 1 || cfg.is_gemma4 || cfg.n_heads < m.n_threads || kv.storage_width != 4 ||
+       cfg.sliding_window != 0 || cfg.attn_logit_softcap > 0.0 ||
+       head_dim <= 0 || head_dim % 4 != 0 || m.is_mla ||
+       output_count <= 0 || output_count > 32 ||
+       ffi.is_null(m.mt.attn_scores) || cfg.n_heads > m.mt.attn_scores_heads {
+        << false
+    }
+    $max_pos := 0
+    for t in 0:output_count {
+        p := rows[output_start + t].pos
+        if p > max_pos { max_pos = p }
+    }
+    if max_pos < 4 || max_pos >= m.mt.attn_scores_stride || output_count * (max_pos + 1) < 512 {
+        << false
+    }
+    kv_mul := cfg.n_heads / cfg.n_kv_heads
+    unsafe {
+        ctx := m.pool.scratch()
+        ffi.write_ptr(ctx, 0, ffi.f32_ptr(q))
+        ffi.write_ptr(ctx, 8, ffi.f32_mut_ptr(xb))
+        ffi.write_ptr(ctx, 16, ffi.f32_ptr(&kv.k_blocks))
+        ffi.write_ptr(ctx, 24, ffi.f32_ptr(&kv.v_blocks))
+        ffi.write_ptr(ctx, 32, ffi.int_ptr(&kv.block_tables))
+        ffi.write_ptr(ctx, 40, m.mt.attn_scores)
+        ffi.write_i64(ctx, 48, output_count)
+        ffi.write_i64(ctx, 56, q_row_stride)
+        ffi.write_i64(ctx, 64, head_dim)
+        ffi.write_i64(ctx, 72, kv_mul)
+        ffi.write_i64(ctx, 80, layer_off)
+        ffi.write_i64(ctx, 88, kv.block_stride)
+        ffi.write_i64(ctx, 96, kv.kv_dim)
+        ffi.write_i64(ctx, 104, m.mt.attn_scores_stride)
+        ffi.write_f32(ctx, 112, inv_sqrt_d)
+        for t in 0:output_count {
+            row_idx := output_start + t
+            row := &rows[row_idx]
+            ffi.write_i32(ctx, 120 + t * 4, i32(row.pos))
+            ffi.write_i32(ctx, 248 + t * 4, i32(row.table_offset))
+        }
+        ffi.write_i64(ctx, 384, cfg.n_heads)
+        atomic_store(ffi.offset(ctx, 448), 0)
+        m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_attn_f32_heads))
+    }
+    << true
+}
+
+pub fn apply_lora_rows(out $&[]f32, x &[]f32, x_off int, out_off int, m_cnt int,
+                   out_dim int, in_dim int, lp &mcore.LoraPair) {
+    if lp.rank <= 0 || m_cnt <= 0 || out_dim <= 0 || in_dim <= 0 { << }
+    if m_cnt == 1 && x_off == 0 && out_off == 0 && out.len >= out_dim && x.len >= in_dim {
+        tensor.lora_add_f32(out, x, &lp.a, &lp.b, out_dim, in_dim, lp.rank, lp.scale)
+        <<
+    }
+    $xr := common.alloc_zeros(in_dim)
+    $yr := common.alloc_zeros(out_dim)
+    for m in 0:m_cnt {
+        xb := x_off + m * in_dim
+        ob := out_off + m * out_dim
+        for j in 0:in_dim { xr[j] = x[xb + j] }
+        for i in 0:out_dim { yr[i] = out[ob + i] }
+        tensor.lora_add_f32($&yr, &xr, &lp.a, &lp.b, out_dim, in_dim, lp.rank, lp.scale)
+        for i in 0:out_dim { out[ob + i] = yr[i] }
+    }
+}

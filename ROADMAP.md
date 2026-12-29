@@ -69,9 +69,9 @@
 1. **Gemma-4 architecture & quantization kernels**:
    - Full `gemma4` loader & execution: alternating Sliding Window Attention (SWA) vs Full attention (`head_dim=256/512`), per-layer KV heads & `shared_kv_layers`, per-layer `feed_forward_length`, per-layer embeddings (`per_layer_token_embd` / `per_layer_model_proj` / `inp_gate` / `proj`), `layer_output_scale`, `post_norm`, `final_logit_softcapping=30.0`, and `gemma4` tokenizer.
    - Mixed-quant CPU + Metal kernels: `BF16`, `IQ3_XS`, `IQ4_NL` / `IQ4_XS` dequantization & SIMD/MSL dot-product kernels targeting local `~/ai/models/gemma-4/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive.gguf` (3.13 GB) and `gemma-4-31b-it-uncensored-heretic.Q4_K_M.gguf` (18.69 GB).
-2. **Modular package refactor & Interactive Chat**:
-   - Split `main.xu` into clean subpackages (`gguf/`, `tokenizer/`, `sampler/`, `kv/`, `server/`, `train/`, `cli/`) while preserving `XU_TENSOR_FUSION=1` hot-path lowering and zero-dylib linkage.
-   - Add `xullm chat` REPL with token streaming, auto-detected chat templates, `/reset`, `/stats`, and system prompt support.
+2. **Modular package refactor, Interactive Chat & UX (`v0.2.0`) — [Done]**:
+   - Modular subpackage refactor completed (`common/`, `mcore/`, `tokenizer/`, `sampler/`, `engine/`, `loader/{gguf_header,gguf,hf,lora,metal_init,safetensors}.xu`, `serve/{http,protocol,scheduler,webui}.xu`, `train/`, `cli/{commands,help,options,chat}.xu`, split `gpu_metal/{mod,encode,forward,shaders,stream}.xu`, 7-line `main.xu`) with bundled `mcore.InferScratch` / `mcore.SampleParams`, preserving `XU_TENSOR_FUSION=1` hot-path lowering and zero non-system dylib linkage.
+   - Added `xullm run` / `xullm chat` REPL with smart Apple Silicon defaults, token streaming, KV prefix cache reuse, auto-detected chat templates (including Gemma-4 `<|turn>`), slash commands, natural float sampling flags, strict unknown-flag typo hints, local model-cache resolution, `models pull` auto-filename inference, `--json` for `inspect`/`models list`, and built-in zero-CDN Web Chat UI at `GET /`.
 
 ---
 

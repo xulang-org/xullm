@@ -1,0 +1,222 @@
+@common
+
+#encoding/json
+#errors
+#os
+#strconv
+
+pub fn starts_with(s &string, prefix string) bool {
+    if s.len < prefix.len { << false }
+    for i in 0:prefix.len {
+        if (*s)[i] != prefix[i] { << false }
+    }
+    << true
+}
+
+pub fn ends_with(s &string, suffix string) bool {
+    if s.len < suffix.len { << false }
+    start := s.len - suffix.len
+    for i in 0:suffix.len {
+        if (*s)[start + i] != suffix[i] { << false }
+    }
+    << true
+}
+
+pub fn str_match_at(text &string, off int, pat &string) bool {
+    if pat.len <= 0 || off + pat.len > text.len { << false }
+    for i in 0:pat.len {
+        if (*text)[off + i] != (*pat)[i] { << false }
+    }
+    << true
+}
+
+pub fn find_substr(s &string, pat &string) int {
+    if pat.len <= 0 || pat.len > s.len { << -1 }
+    limit := s.len - pat.len + 1
+    for i in 0:limit {
+        if str_match_at(s, i, pat) { << i }
+    }
+    << -1
+}
+
+pub fn find_substr_from(hay &string, needle &string, start int) int {
+    if needle.len == 0 { << start }
+    if start < 0 || needle.len > hay.len - start { << -1 }
+    limit := hay.len - needle.len + 1
+    for i in start:limit {
+        $ok := true
+        for j in 0:needle.len {
+            if (*hay)[i + j] != (*needle)[j] {
+                ok = false
+                <-
+            }
+        }
+        if ok { << i }
+    }
+    << -1
+}
+
+pub fn trim_ws(s &string) string {
+    $l := 0
+    $r := s.len
+    while l < r {
+        c := (*s)[l] & 255
+        if c == 32 || c == 9 || c == 10 || c == 13 { l += 1 } else { <- }
+    }
+    while r > l {
+        c := (*s)[r - 1] & 255
+        if c == 32 || c == 9 || c == 10 || c == 13 { r -= 1 } else { <- }
+    }
+    << (*s)[l:r]
+}
+
+pub fn split_lines_trim(text &string) []string {
+    $out := []string{}
+    $start := 0
+    for i in 0:(text.len + 1) {
+        $is_nl := i == text.len
+        if !is_nl { is_nl = ((*text)[i] & 255) == 10 }
+        if is_nl {
+            $end := i
+            while end > start && ((*text)[end - 1] & 255) == 13 { end -= 1 }
+            if end > start {
+                line := trim_ws(&(*text)[start:end])
+                if line.len > 0 { out.push(line) }
+            }
+            start = i + 1
+        }
+    }
+    << out
+}
+
+pub fn parse_f64_str(s &string) f64 {
+    t := trim_ws(s)
+    doc := json.parse(&t)
+    if doc.ok() && doc.is_number(doc.root()) {
+        << doc.as_f64(doc.root()) >>>
+    }
+    >> errors.new("invalid float value: " + (*s))
+}
+
+pub fn try_parse_int_or(s &string, def int) int {
+    << strconv.atoi(s) >>> (_) { << def }
+}
+
+pub fn try_parse_f64_or(s &string, def f64) f64 {
+    << parse_f64_str(s) >>> (_) { << def }
+}
+
+pub fn try_read_file(path string) string {
+    << os.read(path) >>> (_) { << "" }
+}
+
+pub fn join_ints(vals &[]int) string {
+    $out := ""
+    for i in 0:vals.len {
+        if i > 0 { out.push_str(",") }
+        out.push_str(str(vals[i]))
+    }
+    << out
+}
+
+pub fn doc_get_or(doc &json.Doc, obj int, key string, def int) int {
+    << doc.get(obj, key) >>> (_) { << def }
+}
+
+pub fn doc_str_node_or(doc &json.Doc, node int, def string) string {
+    << doc.as_string(node) >>> (_) { << def }
+}
+
+pub fn doc_encode_or(doc &json.Doc, node int, def string) string {
+    << doc.encode(node) >>> (_) { << def }
+}
+
+pub fn doc_str_or(doc &json.Doc, obj int, key string, def string) string {
+    if obj < 0 || !doc.is_dict(obj) || !doc.has(obj, key) { << def }
+    n := doc.get(obj, key) >>> (_) { << def }
+    if doc.is_string(n) { << doc.as_string(n) >>> (_) { << def } }
+    << def
+}
+
+pub fn doc_int_or(doc &json.Doc, obj int, key string, def int) int {
+    if obj < 0 || !doc.is_dict(obj) || !doc.has(obj, key) { << def }
+    n := doc.get(obj, key) >>> (_) { << def }
+    if doc.is_number(n) { << doc.as_int(n) >>> (_) { << def } }
+    << def
+}
+
+pub fn doc_f64_or(doc &json.Doc, obj int, key string, def f64) f64 {
+    if obj < 0 || !doc.is_dict(obj) || !doc.has(obj, key) { << def }
+    n := doc.get(obj, key) >>> (_) { << def }
+    if doc.is_number(n) { << doc.as_f64(n) >>> (_) { << def } }
+    << def
+}
+
+pub fn doc_bool_or(doc &json.Doc, obj int, key string, def bool) bool {
+    if obj < 0 || !doc.is_dict(obj) || !doc.has(obj, key) { << def }
+    n := doc.get(obj, key) >>> (_) { << def }
+    if doc.is_bool(n) { << doc.as_bool(n) >>> (_) { << def } }
+    << def
+}
+
+pub fn meta_int(doc &json.Doc, meta int, key string) int {
+    s := doc.as_string(doc.get(meta, key))
+    << strconv.atoi(&s) >>>
+}
+
+pub fn edit_distance(a &string, b &string) int {
+    na := a.len
+    nb := b.len
+    if na == 0 { << nb }
+    if nb == 0 { << na }
+    $prev2 := []int{}
+    $prev := []int{}
+    $curr := []int{}
+    prev2.reserve(nb + 1)
+    prev.reserve(nb + 1)
+    curr.reserve(nb + 1)
+    for j in 0:(nb + 1) {
+        prev2.push(0)
+        prev.push(j)
+        curr.push(0)
+    }
+    for i in 1:(na + 1) {
+        curr[0] = i
+        ca := (*a)[i - 1] & 255
+        for j in 1:(nb + 1) {
+            cb := (*b)[j - 1] & 255
+            $cost := 0
+            if ca != cb { cost = 1 }
+            $best := prev[j] + 1
+            ins := curr[j - 1] + 1
+            if ins < best { best = ins }
+            sub := prev[j - 1] + cost
+            if sub < best { best = sub }
+            if i > 1 && j > 1 && ca == ((*b)[j - 2] & 255) && ((*a)[i - 2] & 255) == cb {
+                tr := prev2[j - 2] + 1
+                if tr < best { best = tr }
+            }
+            curr[j] = best
+        }
+        for j in 0:(nb + 1) {
+            prev2[j] = prev[j]
+            prev[j] = curr[j]
+        }
+    }
+    << prev[nb]
+}
+
+pub fn closest_match(input &string, candidates &[]string, max_dist int) string {
+    $best := ""
+    $best_d := max_dist + 1
+    for i in 0:candidates.len {
+        cand := &candidates[i]
+        d := edit_distance(input, cand)
+        if d < best_d {
+            best_d = d
+            best = (*cand) + ""
+        }
+    }
+    if best_d <= max_dist { << best }
+    << ""
+}

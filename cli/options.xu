@@ -1,0 +1,533 @@
+@cli
+
+#common
+#mcore
+#sync/pool as sync_pool
+#strconv
+#tensor
+
+struct CliOptions {
+    args []string
+    ctx_limit int
+    kv_dtype tensor.DType
+    temp_milli int
+    top_k_arg int
+    max_tokens_arg int
+    top_p_milli int
+    min_p_milli int
+    repeat_penalty_milli int
+    presence_penalty_milli int
+    frequency_penalty_milli int
+    max_slots_arg int
+    api_key string
+    seed int
+    ignore_eos bool
+    use_q8k_act bool
+    threads_arg int
+    rope_type_arg string
+    lora_arg string
+    lora_scale f64
+    draft_arg string
+    draft_k int
+    lora_rank int
+    lora_alpha f64
+    train_steps int
+    train_lr f64
+    train_max_grad_norm f64
+    stride_arg int
+    dataset_arg string
+    grad_accum int
+    warmup_steps int
+    lr_schedule string
+    dpo_beta f64
+    teacher_arg string
+    distill_temp f64
+    distill_alpha f64
+    kl_beta f64
+    clip_eps f64
+    grammar_arg string
+    json_schema_arg string
+    gbnf_max_branches int
+    save_ckpt_arg string
+    resume_ckpt_arg string
+    models_dir_arg string
+    verifier_arg string
+    group_size_arg int
+    gen_tokens_arg int
+    rlvr_temp_milli int
+    qtype_arg string
+    mmproj_arg string
+    image_args []string
+    allow_private_img_urls bool
+    block_private_img_urls bool
+    disable_remote_img_urls bool
+    force_f32_act bool
+    gpu_layers_arg int
+    mem_budget_arg int
+    gpu_pack_arg bool
+    stream_resident_arg int
+    moe_cache_slots_arg int
+    prompt_arg string
+    system_arg string
+    raw_mode bool
+    greedy bool
+    force_cpu bool
+    host_arg string
+    port_arg int
+    no_ui bool
+    quiet bool
+    json_out bool
+    has_ctx bool
+    has_threads bool
+    has_gpu bool
+    has_kv_dtype bool
+    has_temp bool
+    has_max_tokens bool
+    has_top_k bool
+    has_host bool
+    has_port bool
+    want_help bool
+    want_version bool
+}
+
+fn default_cli_options() CliOptions {
+    << CliOptions{
+        args: []string{},
+        ctx_limit: mcore.DEFAULT_CTX_LIMIT,
+        kv_dtype: tensor.dtype_f32(),
+        temp_milli: 0,
+        top_k_arg: 40,
+        max_tokens_arg: 16,
+        top_p_milli: 1000,
+        min_p_milli: 0,
+        repeat_penalty_milli: 1000,
+        presence_penalty_milli: 0,
+        frequency_penalty_milli: 0,
+        max_slots_arg: mcore.MAX_BATCH_SLOTS,
+        api_key: "",
+        seed: 20261124,
+        ignore_eos: false,
+        use_q8k_act: false,
+        threads_arg: 1,
+        rope_type_arg: "auto",
+        lora_arg: "",
+        lora_scale: 0.0,
+        draft_arg: "",
+        draft_k: 4,
+        lora_rank: 4,
+        lora_alpha: 8.0,
+        train_steps: 20,
+        train_lr: 0.05,
+        train_max_grad_norm: 0.0,
+        stride_arg: 0,
+        dataset_arg: "",
+        grad_accum: 1,
+        warmup_steps: 0,
+        lr_schedule: "constant",
+        dpo_beta: 0.1,
+        teacher_arg: "",
+        distill_temp: 2.0,
+        distill_alpha: 0.5,
+        kl_beta: 0.04,
+        clip_eps: 0.2,
+        grammar_arg: "",
+        json_schema_arg: "",
+        gbnf_max_branches: 64,
+        save_ckpt_arg: "",
+        resume_ckpt_arg: "",
+        models_dir_arg: "",
+        verifier_arg: "contains",
+        group_size_arg: 4,
+        gen_tokens_arg: 8,
+        rlvr_temp_milli: 800,
+        qtype_arg: "q4_0",
+        mmproj_arg: "",
+        image_args: []string{},
+        allow_private_img_urls: false,
+        block_private_img_urls: false,
+        disable_remote_img_urls: false,
+        force_f32_act: false,
+        gpu_layers_arg: 0,
+        mem_budget_arg: 0,
+        gpu_pack_arg: true,
+        stream_resident_arg: -1,
+        moe_cache_slots_arg: -1,
+        prompt_arg: "",
+        system_arg: "",
+        raw_mode: false,
+        greedy: false,
+        force_cpu: false,
+        host_arg: "127.0.0.1",
+        port_arg: 8080,
+        no_ui: false,
+        quiet: false,
+        json_out: false,
+        has_ctx: false,
+        has_threads: false,
+        has_gpu: false,
+        has_kv_dtype: false,
+        has_temp: false,
+        has_max_tokens: false,
+        has_top_k: false,
+        has_host: false,
+        has_port: false,
+        want_help: false,
+        want_version: false
+    }
+}
+
+fn known_cli_flags() []string {
+    << [
+        "--ctx", "--kv-dtype", "--temp", "-t", "--top-k", "-k", "--max-tokens", "-n",
+        "--prompt", "-p", "--system", "-s", "--top-p", "--min-p",
+        "--repeat-penalty", "--presence-penalty", "--frequency-penalty",
+        "--max-slots", "--api-key", "--seed", "--ignore-eos", "--q8k-act", "--f32-act",
+        "--allow-private-image-urls", "--block-private-image-urls", "--disable-remote-image-urls",
+        "--gpu", "--cpu", "--no-gpu-pack", "-ngl", "--gpu-layers", "--mem-budget",
+        "--stream-resident", "--moe-cache-slots", "--threads", "--rope-type",
+        "--lora", "--lora-scale", "--draft", "--draft-k", "--lora-rank", "--lora-alpha",
+        "--steps", "--lr", "--max-grad-norm", "--stride", "--dataset", "--grad-accum",
+        "--warmup-steps", "--lr-schedule", "--dpo-beta", "--teacher", "--distill-temp",
+        "--distill-alpha", "--kl-beta", "--clip-eps", "--grammar", "--json-schema",
+        "--gbnf-max-branches", "--save-ckpt", "--resume-ckpt", "--models-dir",
+        "--verifier", "--group-size", "--gen-tokens", "--type", "--mmproj", "--image",
+        "--raw", "--greedy", "--host", "--port", "--no-ui", "-q", "--quiet", "--json",
+        "-h", "--help", "-V", "--version"
+    ]
+}
+
+fn is_value_flag(arg &string) bool {
+    a := *arg
+    << a == "--ctx" || a == "--kv-dtype" || a == "--top-p" || a == "--min-p" ||
+       a == "--repeat-penalty" || a == "--presence-penalty" || a == "--frequency-penalty" ||
+       a == "--max-slots" || a == "--api-key" || a == "--seed" ||
+       a == "-ngl" || a == "--gpu-layers" || a == "--mem-budget" ||
+       a == "--stream-resident" || a == "--moe-cache-slots" || a == "--threads" ||
+       a == "--rope-type" || a == "--lora" || a == "--lora-scale" ||
+       a == "--draft" || a == "--draft-k" || a == "--lora-rank" || a == "--lora-alpha" ||
+       a == "--steps" || a == "--lr" || a == "--max-grad-norm" || a == "--stride" ||
+       a == "--dataset" || a == "--grad-accum" || a == "--warmup-steps" || a == "--lr-schedule" ||
+       a == "--dpo-beta" || a == "--teacher" || a == "--distill-temp" || a == "--distill-alpha" ||
+       a == "--kl-beta" || a == "--clip-eps" || a == "--grammar" || a == "--json-schema" ||
+       a == "--gbnf-max-branches" || a == "--save-ckpt" || a == "--resume-ckpt" ||
+       a == "--models-dir" || a == "--verifier" || a == "--group-size" || a == "--gen-tokens" ||
+       a == "--temp" || a == "-t" || a == "--top-k" || a == "-k" ||
+       a == "--max-tokens" || a == "-n" || a == "--prompt" || a == "-p" ||
+       a == "--system" || a == "-s" || a == "--host" || a == "--port" ||
+       a == "--type" || a == "--mmproj" || a == "--image"
+}
+
+fn parse_int_opt(raw_args &[]string, ai $&int, label string, out $&int) bool {
+    ns := raw_args[*ai + 1]
+    val := strconv.atoi(&ns) >>> (err) {
+        eprintln("invalid " + label + ": " + err.msg())
+        << false
+    }
+    *out = val
+    *ai += 2
+    << true
+}
+
+fn parse_f64_opt(raw_args &[]string, ai $&int, label string, out $&f64) bool {
+    ns := raw_args[*ai + 1]
+    val := common.parse_f64_str(&ns) >>> (err) {
+        eprintln("invalid " + label + ": " + err.msg())
+        << false
+    }
+    *out = val
+    *ai += 2
+    << true
+}
+
+fn parse_milli_str(s &string, label string, out $&int) bool {
+    $has_dot := false
+    for i in 0:s.len {
+        if ((*s)[i] & 255) == 46 {
+            has_dot = true
+            <-
+        }
+    }
+    if has_dot {
+        fv := common.parse_f64_str(s) >>> (err) {
+            eprintln("invalid " + label + ": " + err.msg())
+            << false
+        }
+        scaled := fv * 1000.0
+        if scaled >= 0.0 {
+            *out = int(scaled + 0.5)
+        } else {
+            *out = int(scaled - 0.5)
+        }
+        << true
+    }
+    iv := strconv.atoi(s) >>> (err) {
+        eprintln("invalid " + label + ": " + err.msg())
+        << false
+    }
+    *out = iv
+    << true
+}
+
+fn parse_milli_opt(raw_args &[]string, ai $&int, label string, out $&int) bool {
+    ns := raw_args[*ai + 1]
+    if !parse_milli_str(&ns, label, out) { << false }
+    *ai += 2
+    << true
+}
+
+fn parse_cli_args(raw_args &[]string, opts $&CliOptions) bool {
+    flags := known_cli_flags()
+    $ai := 1
+    $end_opts := false
+    while ai < raw_args.len {
+        arg := raw_args[ai]
+        if end_opts {
+            opts.args.push(~arg)
+            ai += 1
+            ->
+        }
+        if arg == "--" {
+            end_opts = true
+            ai += 1
+            ->
+        }
+        has_val := ai + 1 < raw_args.len
+        if !has_val && is_value_flag(&arg) {
+            eprintln("missing value for '" + arg + "'")
+            << false
+        }
+        if arg == "--ctx" {
+            if !parse_int_opt(raw_args, $&ai, "--ctx", $&opts.ctx_limit) { << false }
+            opts.has_ctx = true
+        } else if arg == "--kv-dtype" {
+            ds := raw_args[ai + 1]
+            opts.kv_dtype = tensor.dtype_named(&ds) >>> (err) {
+                eprintln("invalid --kv-dtype: " + err.msg())
+                << false
+            }
+            opts.has_kv_dtype = true
+            ai += 2
+        } else if arg == "--top-p" {
+            if !parse_milli_opt(raw_args, $&ai, "--top-p", $&opts.top_p_milli) { << false }
+        } else if arg == "--min-p" {
+            if !parse_milli_opt(raw_args, $&ai, "--min-p", $&opts.min_p_milli) { << false }
+        } else if arg == "--repeat-penalty" {
+            if !parse_milli_opt(raw_args, $&ai, "--repeat-penalty", $&opts.repeat_penalty_milli) { << false }
+        } else if arg == "--presence-penalty" {
+            if !parse_milli_opt(raw_args, $&ai, "--presence-penalty", $&opts.presence_penalty_milli) { << false }
+        } else if arg == "--frequency-penalty" {
+            if !parse_milli_opt(raw_args, $&ai, "--frequency-penalty", $&opts.frequency_penalty_milli) { << false }
+        } else if arg == "--max-slots" {
+            if !parse_int_opt(raw_args, $&ai, "--max-slots", $&opts.max_slots_arg) { << false }
+            if opts.max_slots_arg < 1 { opts.max_slots_arg = 1 }
+        } else if arg == "--api-key" {
+            opts.api_key = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--seed" {
+            if !parse_int_opt(raw_args, $&ai, "--seed", $&opts.seed) { << false }
+        } else if arg == "--ignore-eos" {
+            opts.ignore_eos = true
+            ai += 1
+        } else if arg == "--q8k-act" {
+            opts.use_q8k_act = true
+            ai += 1
+        } else if arg == "--f32-act" {
+            opts.force_f32_act = true
+            ai += 1
+        } else if arg == "--allow-private-image-urls" {
+            opts.allow_private_img_urls = true
+            ai += 1
+        } else if arg == "--block-private-image-urls" {
+            opts.block_private_img_urls = true
+            ai += 1
+        } else if arg == "--disable-remote-image-urls" {
+            opts.disable_remote_img_urls = true
+            ai += 1
+        } else if arg == "--gpu" {
+            opts.gpu_layers_arg = -1
+            opts.has_gpu = true
+            ai += 1
+        } else if arg == "--cpu" {
+            opts.force_cpu = true
+            opts.gpu_layers_arg = 0
+            opts.has_gpu = true
+            ai += 1
+        } else if arg == "--no-gpu-pack" {
+            opts.gpu_pack_arg = false
+            ai += 1
+        } else if arg == "-ngl" || arg == "--gpu-layers" {
+            if !parse_int_opt(raw_args, $&ai, "--gpu-layers", $&opts.gpu_layers_arg) { << false }
+            opts.has_gpu = true
+        } else if arg == "--mem-budget" {
+            if !parse_int_opt(raw_args, $&ai, "--mem-budget", $&opts.mem_budget_arg) { << false }
+        } else if arg == "--stream-resident" {
+            if !parse_int_opt(raw_args, $&ai, "--stream-resident", $&opts.stream_resident_arg) { << false }
+        } else if arg == "--moe-cache-slots" {
+            if !parse_int_opt(raw_args, $&ai, "--moe-cache-slots", $&opts.moe_cache_slots_arg) { << false }
+        } else if arg == "--threads" {
+            if !parse_int_opt(raw_args, $&ai, "--threads", $&opts.threads_arg) { << false }
+            if opts.threads_arg <= 0 { opts.threads_arg = sync_pool.cpu_count() }
+            opts.has_threads = true
+        } else if arg == "--rope-type" {
+            rt := raw_args[ai + 1]
+            if rt != "auto" && rt != "norm" && rt != "neox" {
+                eprintln("invalid --rope-type (expected auto|norm|neox): " + rt)
+                << false
+            }
+            opts.rope_type_arg = rt + ""
+            ai += 2
+        } else if arg == "--lora" {
+            opts.lora_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--lora-scale" {
+            if !parse_f64_opt(raw_args, $&ai, "--lora-scale", $&opts.lora_scale) { << false }
+        } else if arg == "--draft" {
+            opts.draft_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--draft-k" {
+            if !parse_int_opt(raw_args, $&ai, "--draft-k", $&opts.draft_k) { << false }
+            if opts.draft_k < 1 { opts.draft_k = 1 }
+        } else if arg == "--lora-rank" {
+            if !parse_int_opt(raw_args, $&ai, "--lora-rank", $&opts.lora_rank) { << false }
+        } else if arg == "--lora-alpha" {
+            if !parse_f64_opt(raw_args, $&ai, "--lora-alpha", $&opts.lora_alpha) { << false }
+        } else if arg == "--steps" {
+            if !parse_int_opt(raw_args, $&ai, "--steps", $&opts.train_steps) { << false }
+        } else if arg == "--lr" {
+            if !parse_f64_opt(raw_args, $&ai, "--lr", $&opts.train_lr) { << false }
+        } else if arg == "--max-grad-norm" {
+            if !parse_f64_opt(raw_args, $&ai, "--max-grad-norm", $&opts.train_max_grad_norm) { << false }
+        } else if arg == "--stride" {
+            if !parse_int_opt(raw_args, $&ai, "--stride", $&opts.stride_arg) { << false }
+        } else if arg == "--dataset" {
+            opts.dataset_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--grad-accum" {
+            if !parse_int_opt(raw_args, $&ai, "--grad-accum", $&opts.grad_accum) { << false }
+            if opts.grad_accum < 1 { opts.grad_accum = 1 }
+        } else if arg == "--warmup-steps" {
+            if !parse_int_opt(raw_args, $&ai, "--warmup-steps", $&opts.warmup_steps) { << false }
+        } else if arg == "--lr-schedule" {
+            ls := raw_args[ai + 1]
+            if ls != "constant" && ls != "cosine" {
+                eprintln("invalid --lr-schedule (expected constant|cosine): " + ls)
+                << false
+            }
+            opts.lr_schedule = ls + ""
+            ai += 2
+        } else if arg == "--dpo-beta" {
+            if !parse_f64_opt(raw_args, $&ai, "--dpo-beta", $&opts.dpo_beta) { << false }
+        } else if arg == "--teacher" {
+            opts.teacher_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--distill-temp" {
+            if !parse_f64_opt(raw_args, $&ai, "--distill-temp", $&opts.distill_temp) { << false }
+        } else if arg == "--distill-alpha" {
+            if !parse_f64_opt(raw_args, $&ai, "--distill-alpha", $&opts.distill_alpha) { << false }
+        } else if arg == "--kl-beta" {
+            if !parse_f64_opt(raw_args, $&ai, "--kl-beta", $&opts.kl_beta) { << false }
+        } else if arg == "--clip-eps" {
+            if !parse_f64_opt(raw_args, $&ai, "--clip-eps", $&opts.clip_eps) { << false }
+        } else if arg == "--grammar" {
+            opts.grammar_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--json-schema" {
+            opts.json_schema_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--gbnf-max-branches" {
+            if !parse_int_opt(raw_args, $&ai, "--gbnf-max-branches", $&opts.gbnf_max_branches) { << false }
+            if opts.gbnf_max_branches < 1 { opts.gbnf_max_branches = 1 }
+        } else if arg == "--save-ckpt" {
+            opts.save_ckpt_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--resume-ckpt" {
+            opts.resume_ckpt_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--models-dir" {
+            opts.models_dir_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--verifier" {
+            opts.verifier_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--group-size" {
+            if !parse_int_opt(raw_args, $&ai, "--group-size", $&opts.group_size_arg) { << false }
+            if opts.group_size_arg < 1 { opts.group_size_arg = 1 }
+        } else if arg == "--gen-tokens" {
+            if !parse_int_opt(raw_args, $&ai, "--gen-tokens", $&opts.gen_tokens_arg) { << false }
+            if opts.gen_tokens_arg < 1 { opts.gen_tokens_arg = 1 }
+        } else if arg == "--temp" || arg == "-t" {
+            $tv := 0
+            if !parse_milli_opt(raw_args, $&ai, arg, $&tv) { << false }
+            opts.temp_milli = tv
+            opts.rlvr_temp_milli = tv
+            opts.has_temp = true
+        } else if arg == "--top-k" || arg == "-k" {
+            if !parse_int_opt(raw_args, $&ai, arg, $&opts.top_k_arg) { << false }
+            opts.has_top_k = true
+        } else if arg == "--max-tokens" || arg == "-n" {
+            if !parse_int_opt(raw_args, $&ai, arg, $&opts.max_tokens_arg) { << false }
+            opts.has_max_tokens = true
+        } else if arg == "--prompt" || arg == "-p" {
+            opts.prompt_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--system" || arg == "-s" {
+            opts.system_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--raw" {
+            opts.raw_mode = true
+            ai += 1
+        } else if arg == "--greedy" {
+            opts.greedy = true
+            opts.temp_milli = 0
+            opts.rlvr_temp_milli = 0
+            opts.has_temp = true
+            ai += 1
+        } else if arg == "--host" {
+            opts.host_arg = raw_args[ai + 1] + ""
+            opts.has_host = true
+            ai += 2
+        } else if arg == "--port" {
+            if !parse_int_opt(raw_args, $&ai, "--port", $&opts.port_arg) { << false }
+            if opts.port_arg < 0 || opts.port_arg > 65535 {
+                eprintln("invalid --port (expected 0..65535): " + str(opts.port_arg))
+                << false
+            }
+            opts.has_port = true
+        } else if arg == "--no-ui" {
+            opts.no_ui = true
+            ai += 1
+        } else if arg == "-q" || arg == "--quiet" {
+            opts.quiet = true
+            ai += 1
+        } else if arg == "--json" {
+            opts.json_out = true
+            ai += 1
+        } else if arg == "--type" {
+            opts.qtype_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--mmproj" {
+            opts.mmproj_arg = raw_args[ai + 1] + ""
+            ai += 2
+        } else if arg == "--image" {
+            opts.image_args.push(raw_args[ai + 1] + "")
+            ai += 2
+        } else if arg == "-h" || arg == "--help" {
+            opts.want_help = true
+            ai += 1
+        } else if arg == "-V" || arg == "--version" {
+            opts.want_version = true
+            ai += 1
+        } else if arg.len > 1 && (arg[0] & 255) == 45 {
+            best := common.closest_match(&arg, &flags, 3)
+            $msg := "xullm: unknown option '" + arg + "'"
+            if best.len > 0 { msg = msg + " (did you mean '" + best + "'?)" }
+            eprintln(msg)
+            eprintln("Run 'xullm help' to see available options.")
+            << false
+        } else {
+            opts.args.push(~arg)
+            ai += 1
+        }
+    }
+    << true
+}

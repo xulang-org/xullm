@@ -1,0 +1,291 @@
+@mcore
+
+#common
+#errors
+#tensor
+
+pub struct PagedKvCache {
+    pub max_slots int
+    pub num_blocks int
+    pub blocks_per_seq int
+    pub block_size int
+    pub n_layers int
+    pub layer_stride int
+    pub block_stride int
+    pub kv_dim int
+    pub dtype tensor.DType
+    pub storage_width int
+    pub storage_bytes int
+    pub compact_k16 []u16
+    pub compact_v16 []u16
+    pub compact_k8 []u8
+    pub compact_v8 []u8
+    pub k_blocks []f32
+    pub v_blocks []f32
+    pub free_stack []int
+    pub free_top int
+    pub alloc_count int
+    pub block_tables []int
+    pub slot_num_blocks []int
+    pub ssm_d_inner int
+    pub ssm_d_conv int
+    pub ssm_d_state int
+    pub ssm_conv_stride int
+    pub ssm_state_stride int
+    pub ssm_conv_state []f32
+    pub ssm_state []f32
+}
+
+pub struct SsmSlotSnapshot {
+    pub conv []f32
+    pub state []f32
+}
+
+pub fn dot_offset(a &[]f32, off_a int, b &[]f32, off_b int, n int) f32 {
+    $acc := f32(0)
+    for i in 0:n {
+        acc += a[off_a + i] * b[off_b + i]
+    }
+    << acc
+}
+
+pub fn axpy_offset(dst $&[]f32, off_d int, src &[]f32, off_s int, alpha f32, n int) {
+    for i in 0:n {
+        dst[off_d + i] += alpha * src[off_s + i]
+    }
+}
+
+pub fn vadd_inplace(dst $&[]f32, src &[]f32, n int) {
+    for i in 0:n {
+        dst[i] += src[i]
+    }
+}
+
+pub fn new_paged_kv_cache(cfg &ModelConfig, max_slots int, dtype tensor.DType) PagedKvCache {
+    if cfg.max_seq_len <= 0 { >> errors.new("KV cache requires a positive context length") }
+    blocks_per_seq := 1 + (cfg.max_seq_len - 1) / KV_BLOCK_SIZE
+    num_blocks := common.checked_size_product(max_slots, blocks_per_seq) >>>
+    layer_stride := common.checked_size_product(KV_BLOCK_SIZE, cfg.kv_dim) >>>
+    $kv_layers := cfg.n_layers
+    if cfg.n_kv_layers > 0 && cfg.n_kv_layers < kv_layers { kv_layers = cfg.n_kv_layers }
+    block_stride := common.checked_size_product(kv_layers, layer_stride) >>>
+    pool_elems := common.checked_size_product(num_blocks, block_stride) >>>
+    width := dtype.element_bytes()
+    storage_bytes := common.checked_size_product(pool_elems, 2 * width) >>>
+    $f32_keys := []f32{}
+    $f32_values := []f32{}
+    $keys16 := []u16{}
+    $values16 := []u16{}
+    $keys8 := []u8{}
+    $values8 := []u8{}
+    if width == 4 {
+        f32_keys.resize_zero(pool_elems)
+        f32_values.resize_zero(pool_elems)
+    } else if width == 2 {
+        keys16.resize_zero(pool_elems)
+        values16.resize_zero(pool_elems)
+    } else {
+        keys8.resize_zero(pool_elems)
+        values8.resize_zero(pool_elems)
+    }
+
+    $free_stack := []int{}
+    $b := num_blocks - 1
+    while b >= 0 {
+        free_stack.push(b)
+        b -= 1
+    }
+    $block_tables := []int{}
+    for _ in 0:num_blocks { block_tables.push(-1) }
+    $slot_num_blocks := []int{}
+    for _ in 0:max_slots { slot_num_blocks.push(0) }
+    ssm_d_inner := cfg.ssm_inner_size
+    ssm_d_conv := cfg.ssm_conv_kernel
+    ssm_d_state := cfg.ssm_state_size
+    $ssm_conv_stride := 0
+    if ssm_d_inner > 0 && ssm_d_conv > 1 {
+        ssm_conv_stride = common.checked_size_product(ssm_d_inner, ssm_d_conv - 1) >>>
+    }
+    $ssm_state_stride := 0
+    if ssm_d_inner > 0 && ssm_d_state > 0 {
+        ssm_state_stride = common.checked_size_product(ssm_d_inner, ssm_d_state) >>>
+    }
+    $ssm_conv_state := []f32{}
+    if ssm_conv_stride > 0 {
+        conv_elems := common.checked_size_product(max_slots * cfg.n_layers, ssm_conv_stride) >>>
+        ssm_conv_state.resize_zero(conv_elems)
+    }
+    $ssm_state := []f32{}
+    if ssm_state_stride > 0 {
+        st_elems := common.checked_size_product(max_slots * cfg.n_layers, ssm_state_stride) >>>
+        ssm_state.resize_zero(st_elems)
+    }
+
+    << PagedKvCache{
+        max_slots: max_slots,
+        num_blocks: num_blocks,
+        blocks_per_seq: blocks_per_seq,
+        block_size: KV_BLOCK_SIZE,
+        n_layers: cfg.n_layers,
+        layer_stride: layer_stride,
+        block_stride: block_stride,
+        kv_dim: cfg.kv_dim,
+        dtype: dtype, storage_width: width, storage_bytes: storage_bytes,
+        k_blocks: f32_keys, v_blocks: f32_values,
+        compact_k16: keys16, compact_v16: values16,
+        compact_k8: keys8, compact_v8: values8,
+        free_stack: free_stack,
+        free_top: num_blocks,
+        alloc_count: 0,
+        block_tables: block_tables,
+        slot_num_blocks: slot_num_blocks,
+        ssm_d_inner: ssm_d_inner,
+        ssm_d_conv: ssm_d_conv,
+        ssm_d_state: ssm_d_state,
+        ssm_conv_stride: ssm_conv_stride,
+        ssm_state_stride: ssm_state_stride,
+        ssm_conv_state: ssm_conv_state,
+        ssm_state: ssm_state
+    }
+}
+
+pub fn kv_ensure_block(kv $&PagedKvCache, slot int, pos int) int {
+    logical := pos / kv.block_size
+    if logical < 0 || logical >= kv.blocks_per_seq {
+        >> errors.new("kv sequence length exceeds max_seq_len")
+    }
+    t_idx := slot * kv.blocks_per_seq + logical
+    pb := kv.block_tables[t_idx]
+    if pb >= 0 { << pb }
+    if kv.free_top <= 0 {
+        >> errors.new("paged kv block pool exhausted")
+    }
+    kv.free_top -= 1
+    alloc_pb := kv.free_stack[kv.free_top]
+    kv.block_tables[t_idx] = alloc_pb
+    kv.slot_num_blocks[slot] += 1
+    kv.alloc_count += 1
+    << alloc_pb
+}
+
+pub fn kv_free_slot(kv $&PagedKvCache, slot int) {
+    base := slot * kv.blocks_per_seq
+    for lb in 0:kv.blocks_per_seq {
+        pb := kv.block_tables[base + lb]
+        if pb >= 0 {
+            kv.block_tables[base + lb] = -1
+            kv.free_stack[kv.free_top] = pb
+            kv.free_top += 1
+        }
+    }
+    kv.slot_num_blocks[slot] = 0
+    if kv.ssm_conv_stride > 0 {
+        c_per_slot := kv.n_layers * kv.ssm_conv_stride
+        c0 := slot * c_per_slot
+        for i in 0:c_per_slot { kv.ssm_conv_state[c0 + i] = f32(0) }
+    }
+    if kv.ssm_state_stride > 0 {
+        s_per_slot := kv.n_layers * kv.ssm_state_stride
+        s0 := slot * s_per_slot
+        for i in 0:s_per_slot { kv.ssm_state[s0 + i] = f32(0) }
+    }
+}
+
+pub fn kv_truncate_slot(kv $&PagedKvCache, slot int, keep_tokens int) {
+    $keep_blocks := 0
+    if keep_tokens > 0 { keep_blocks = 1 + (keep_tokens - 1) / kv.block_size }
+    if keep_blocks > kv.blocks_per_seq { keep_blocks = kv.blocks_per_seq }
+    base := slot * kv.blocks_per_seq
+    for lb in keep_blocks:kv.blocks_per_seq {
+        pb := kv.block_tables[base + lb]
+        if pb >= 0 {
+            kv.block_tables[base + lb] = -1
+            kv.free_stack[kv.free_top] = pb
+            kv.free_top += 1
+            kv.slot_num_blocks[slot] -= 1
+        }
+    }
+}
+
+pub fn kv_snapshot_ssm_slot(kv &PagedKvCache, slot int) SsmSlotSnapshot {
+    $c := []f32{}
+    if kv.ssm_conv_stride > 0 {
+        c_per_slot := kv.n_layers * kv.ssm_conv_stride
+        c.reserve(c_per_slot)
+        c0 := slot * c_per_slot
+        for i in 0:c_per_slot { c.push(kv.ssm_conv_state[c0 + i]) }
+    }
+    $s := []f32{}
+    if kv.ssm_state_stride > 0 {
+        s_per_slot := kv.n_layers * kv.ssm_state_stride
+        s.reserve(s_per_slot)
+        s0 := slot * s_per_slot
+        for i in 0:s_per_slot { s.push(kv.ssm_state[s0 + i]) }
+    }
+    << SsmSlotSnapshot{conv: ~c, state: ~s}
+}
+
+pub fn kv_restore_ssm_slot(kv $&PagedKvCache, slot int, snap &SsmSlotSnapshot) {
+    if kv.ssm_conv_stride > 0 {
+        c_per_slot := kv.n_layers * kv.ssm_conv_stride
+        c0 := slot * c_per_slot
+        for i in 0:c_per_slot { kv.ssm_conv_state[c0 + i] = snap.conv[i] }
+    }
+    if kv.ssm_state_stride > 0 {
+        s_per_slot := kv.n_layers * kv.ssm_state_stride
+        s0 := slot * s_per_slot
+        for i in 0:s_per_slot { kv.ssm_state[s0 + i] = snap.state[i] }
+    }
+}
+
+pub fn kv_write(kv $&PagedKvCache, destination int, keys &[]f32, values &[]f32, source int, count int) {
+    if kv.storage_width == 4 {
+        for i in 0:count {
+            kv.k_blocks[destination + i] = keys[source + i]
+            kv.v_blocks[destination + i] = values[source + i]
+        }
+    } else if kv.storage_width == 2 {
+        for i in 0:count {
+            kv.compact_k16[destination + i] = u16(kv.dtype.encode_bits(keys[source + i]))
+            kv.compact_v16[destination + i] = u16(kv.dtype.encode_bits(values[source + i]))
+        }
+    } else {
+        for i in 0:count {
+            kv.compact_k8[destination + i] = u8(kv.dtype.encode_bits(keys[source + i]))
+            kv.compact_v8[destination + i] = u8(kv.dtype.encode_bits(values[source + i]))
+        }
+    }
+}
+
+pub fn kv_key_dot(kv &PagedKvCache, keys_offset int, q &[]f32, q_offset int, count int) f32 {
+    if kv.storage_width == 4 { << dot_offset(q, q_offset, &kv.k_blocks, keys_offset, count) }
+    $acc := f32(0)
+    if kv.storage_width == 2 {
+        for i in 0:count {
+            key := kv.dtype.decode_bits(int(kv.compact_k16[keys_offset + i]))
+            acc += q[q_offset + i] * key
+        }
+    } else {
+        for i in 0:count {
+            key := kv.dtype.decode_bits(int(kv.compact_k8[keys_offset + i]))
+            acc += q[q_offset + i] * key
+        }
+    }
+    << acc
+}
+
+pub fn kv_value_at(kv &PagedKvCache, index int) f32 {
+    if kv.storage_width == 4 { << kv.v_blocks[index] }
+    if kv.storage_width == 2 { << kv.dtype.decode_bits(int(kv.compact_v16[index])) }
+    << kv.dtype.decode_bits(int(kv.compact_v8[index]))
+}
+
+pub fn kv_add_values(kv &PagedKvCache, off int, out $&[]f32, out_off int, weight f32, count int) {
+    if kv.storage_width == 4 {
+        axpy_offset(out, out_off, &kv.v_blocks, off, weight, count)
+        <<
+    }
+    for i in 0:count {
+        out[out_off + i] += weight * kv_value_at(kv, off + i)
+    }
+}

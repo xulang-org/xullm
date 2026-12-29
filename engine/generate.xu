@@ -1,0 +1,866 @@
+@engine
+
+#common
+#errors
+#ffi
+#gbnf
+#gpu_metal
+#math
+#mcore
+#encoding/json
+#os
+#sampler
+#strconv
+#time
+#tokenizer
+
+pub struct GenOutput {
+    pub ids []int
+    pub text string
+    pub finish_reason string
+    pub prefill_ns int
+    pub decode_ns int
+}
+
+pub struct SpecGenResult {
+    pub out GenOutput
+    pub drafted int
+    pub accepted int
+}
+
+fn write_stdout_raw(s &string) {
+    $off := 0
+    while off < s.len {
+        chunk := (*s)[off:s.len]
+        n := os.fd_write(1, chunk) >>> (_) { << }
+        if n <= 0 { << }
+        off += n
+    }
+}
+
+pub fn trim_stop_sequence(text $&string, stops &[]string) bool {
+    $best_idx := -1
+    for k in 0:stops.len {
+        idx := common.find_substr(text, &stops[k])
+        if idx >= 0 && (best_idx < 0 || idx < best_idx) {
+            best_idx = idx
+        }
+    }
+    if best_idx >= 0 {
+        *text = (*text)[0:best_idx]
+        << true
+    }
+    << false
+}
+
+pub fn run_generation_core(m &mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+                       sc $&mcore.InferScratch,
+                       img_list &[][]f32, text_chunks &[][]int,
+                       max_tokens int, sp &mcore.SampleParams,
+                       out_mode int, shared_prefix int, keep_kv bool,
+                       stops &[]string, gbnf_gr &gbnf.GbnfGrammar) GenOutput {
+    $rng := sp.seed
+    $history := []int{}
+    for ci in 0:text_chunks.len {
+        chk := &text_chunks[ci]
+        for i in 0:chk.len { history.push(chk[i]) }
+    }
+    $n_img_tokens := 0
+    for ii in 0:img_list.len {
+        n_img_tokens += img_list[ii].len / m.cfg.dim
+    }
+    $out_ids := []int{}
+    $out_text := ""
+    $emitted_len := 0
+    $max_stop_len := 0
+    for k in 0:stops.len {
+        if stops[k].len > max_stop_len { max_stop_len = stops[k].len }
+    }
+    $stop_pad := 0
+    if max_stop_len > 1 { stop_pad = max_stop_len - 1 }
+    $finish_reason := "length"
+    $decode_ns := 0
+    pure_greedy := m.metal.active && m.metal.n_gpu_layers == m.cfg.n_layers && m.metal.has_lm_head && n_img_tokens == 0 && !gbnf_gr.active && sp.temp_milli == 0 && sp.repeat_penalty_milli == 1000 && sp.presence_penalty_milli == 0 && sp.frequency_penalty_milli == 0
+    copy_l := !pure_greedy
+    $pref_tok := 0
+    t_pref := time.now()
+    if n_img_tokens > 0 || history.len > 0 {
+        $spref := 0
+        if !m.is_mamba && n_img_tokens == 0 && shared_prefix > 0 && text_chunks.len == 1 && history.len > 0 {
+            spref = shared_prefix
+            if spref >= history.len { spref = history.len - 1 }
+        }
+        if spref > 0 {
+            mcore.kv_truncate_slot(kv, 0, spref)
+            $suffix := []int{}
+            suffix.reserve(history.len - spref)
+            for si in spref:history.len { suffix.push(history[si]) }
+            pref_tok = forward_prefill_batch(m, kv, row_cache, sc, 0, &suffix, spref, true, true, copy_l) >>> (err) {
+                mcore.kv_free_slot(kv, 0)
+                >> err
+            }
+        } else {
+            if keep_kv { mcore.kv_free_slot(kv, 0) }
+            pref_tok = prefill_multimodal_segments(m, kv, row_cache, sc, 0, text_chunks, img_list, true, true, copy_l) >>> (err) {
+                mcore.kv_free_slot(kv, 0)
+                >> err
+            }
+        }
+    }
+    pref_ns := time.since(t_pref)
+    $pos := n_img_tokens + history.len
+    $gst := gbnf.init_state(gbnf_gr)
+    $gcache := gbnf.new_mask_cache(256)
+    $gwarned := false
+    if gbnf_gr.active && gst.is_truncated() && !gwarned {
+        gwarned = true
+        eprintln(gst.warning())
+    }
+
+    if max_tokens > 0 {
+        $next0 := 0
+        if pure_greedy && history.len > 0 {
+            next0 = pref_tok
+        } else {
+            if gbnf_gr.active { gbnf.apply_logit_mask_cached($&sc.logits, 0, &m.gbnf_vocab, gbnf_gr, &gst, $&gcache) }
+            next0 = sampler.sample_token($&sc.logits, m.cfg.vocab_size, &history, sp.temp_milli, sp.top_k, sp.top_p_milli, sp.min_p_milli, sp.repeat_penalty_milli, sp.presence_penalty_milli, sp.frequency_penalty_milli, $&rng)
+        }
+        if !sp.ignore_eos && mcore.is_eos_token(m, next0) {
+            finish_reason = "stop"
+        } else {
+            piece0 := tokenizer.format_piece(m, next0)
+            if gbnf_gr.active {
+                gst = gbnf.advance_piece(gbnf_gr, &gst, &piece0)
+                if gst.is_truncated() && !gwarned {
+                    gwarned = true
+                    eprintln(gst.warning())
+                }
+            }
+            history.push(next0)
+            out_ids.push(next0)
+            out_text = out_text + piece0
+            $stopped := trim_stop_sequence($&out_text, stops)
+            if stopped {
+                finish_reason = "stop"
+            } else if out_mode == mcore.OUT_TOKEN_LOG {
+                println("token:0:" + str(next0) + ":" + piece0)
+            } else if out_mode == mcore.OUT_STREAM_TEXT {
+                safe_end := out_text.len - stop_pad
+                if safe_end > emitted_len {
+                    delta := out_text[emitted_len:safe_end]
+                    emitted_len = safe_end
+                    write_stdout_raw(&delta)
+                }
+            }
+            if !stopped {
+                $cur_tok := next0
+                t_dec := time.now()
+                for g in 1:max_tokens {
+                    if pos >= m.cfg.max_seq_len {
+                        finish_reason = "length"
+                        <-
+                    }
+                    $next_tok := 0
+                    tok_raw := forward_token(m, kv, sc, 0, cur_tok, pos, true, copy_l) >>> (err) {
+                        mcore.kv_free_slot(kv, 0)
+                        >> err
+                    }
+                    pos += 1
+                    if pure_greedy {
+                        next_tok = tok_raw
+                    } else {
+                        if gbnf_gr.active { gbnf.apply_logit_mask_cached($&sc.logits, 0, &m.gbnf_vocab, gbnf_gr, &gst, $&gcache) }
+                        next_tok = sampler.sample_token($&sc.logits, m.cfg.vocab_size, &history, sp.temp_milli, sp.top_k, sp.top_p_milli, sp.min_p_milli, sp.repeat_penalty_milli, sp.presence_penalty_milli, sp.frequency_penalty_milli, $&rng)
+                    }
+                    if !sp.ignore_eos && mcore.is_eos_token(m, next_tok) {
+                        finish_reason = "stop"
+                        <-
+                    }
+                    piece := tokenizer.format_piece(m, next_tok)
+                    if gbnf_gr.active {
+                        gst = gbnf.advance_piece(gbnf_gr, &gst, &piece)
+                        if gst.is_truncated() && !gwarned {
+                            gwarned = true
+                            eprintln(gst.warning())
+                        }
+                    }
+                    history.push(next_tok)
+                    out_ids.push(next_tok)
+                    out_text = out_text + piece
+                    if trim_stop_sequence($&out_text, stops) {
+                        finish_reason = "stop"
+                        <-
+                    }
+                    if out_mode == mcore.OUT_TOKEN_LOG {
+                        println("token:" + str(g) + ":" + str(next_tok) + ":" + piece)
+                    } else if out_mode == mcore.OUT_STREAM_TEXT {
+                        safe_end := out_text.len - stop_pad
+                        if safe_end > emitted_len {
+                            delta := out_text[emitted_len:safe_end]
+                            emitted_len = safe_end
+                            write_stdout_raw(&delta)
+                        }
+                    }
+                    cur_tok = next_tok
+                }
+                decode_ns = time.since(t_dec)
+            }
+        }
+    }
+    if out_mode == mcore.OUT_STREAM_TEXT && out_text.len > emitted_len {
+        tail := out_text[emitted_len:out_text.len]
+        write_stdout_raw(&tail)
+    }
+    if !keep_kv {
+        mcore.kv_free_slot(kv, 0)
+    }
+    << GenOutput{ids: ~out_ids, text: out_text, finish_reason: finish_reason, prefill_ns: pref_ns, decode_ns: decode_ns}
+}
+
+pub fn run_generation_seq(m &mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+                      sc $&mcore.InferScratch,
+                      img_list &[][]f32, text_chunks &[][]int,
+                      max_tokens int, sp &mcore.SampleParams,
+                      verbose bool, gbnf_gr &gbnf.GbnfGrammar) GenOutput {
+    no_stops := []string{}
+    $out_mode := mcore.OUT_QUIET
+    if verbose { out_mode = mcore.OUT_TOKEN_LOG }
+    << run_generation_core(m, kv, row_cache, sc, img_list, text_chunks, max_tokens, sp, out_mode, 0, false, &no_stops, gbnf_gr) >>>
+}
+
+pub fn run_perplexity(m &mcore.Model, kv $&mcore.PagedKvCache,
+                  sc $&mcore.InferScratch,
+                  tokens &[]int, stride_arg int) int {
+    if tokens.len < 2 { >> errors.new("perplexity needs at least 2 tokens") }
+    $win := m.cfg.max_seq_len
+    if win < 2 { >> errors.new("model context must be >= 2 for perplexity") }
+    $stride := stride_arg
+    if stride <= 0 { stride = win / 2 }
+    if stride < 1 { stride = 1 }
+    if stride >= win { stride = win - 1 }
+    vocab := m.cfg.vocab_size
+    $total_nll := 0.0
+    $scored_tokens := 0
+    $scored_until := 1
+    $begin := 0
+    for {
+        $end := begin + win
+        if end > tokens.len { end = tokens.len }
+        wlen := end - begin
+        if wlen >= 2 {
+            for k in 0:(wlen - 1) {
+                _ := forward_token(m, kv, sc, 0, tokens[begin + k], k, true, true) >>> (err) {
+                    mcore.kv_free_slot(kv, 0)
+                    >> err
+                }
+                gpos := begin + k + 1
+                if gpos >= scored_until {
+                    total_nll += -seq_sum_logp(&sc.logits, vocab, tokens[gpos])
+                    scored_tokens += 1
+                }
+            }
+            mcore.kv_free_slot(kv, 0)
+        }
+        if end >= tokens.len { <- }
+        scored_until = end
+        $next_begin := end - (win - stride)
+        if next_begin <= begin { next_begin = begin + 1 }
+        begin = next_begin
+    }
+    mean_nll := total_nll / f64(scored_tokens)
+    ppl := math.exp(mean_nll)
+    println("tokens:" + str(scored_tokens))
+    println("nll:" + strconv.append_float("", mean_nll, 102, 6))
+    println("perplexity:" + strconv.append_float("", ppl, 102, 6))
+    println("kv_free_after:" + str(kv.free_top) + "/" + str(kv.num_blocks))
+    << 0
+}
+
+pub fn run_inspect(m &mcore.Model, model_path &string, load_ns int) int {
+    c := &m.cfg
+    $arch := c.arch + ""
+    if arch.len == 0 { arch = "llama_like" }
+    $qname := "f32_or_mixed"
+    if m.is_q4 { qname = "q4_0" } else if m.is_q8 { qname = "q8_0" }
+    dim := c.dim
+    kv_dim := c.kv_dim
+    nl := c.n_layers
+    per_layer_attn := dim * dim + 2 * kv_dim * dim + dim * dim
+    per_layer_ffn := 3 * dim * c.hidden_dim
+    $est_params := c.vocab_size * dim * 2 + nl * (per_layer_attn + per_layer_ffn)
+    kv_f32 := 2 * nl * kv_dim * 4
+    kv_f16 := 2 * nl * kv_dim * 2
+    kv_fp8 := 2 * nl * kv_dim
+    println("path:" + (*model_path))
+    println("arch:" + arch)
+    println("dim:" + str(c.dim))
+    println("hidden_dim:" + str(c.hidden_dim))
+    println("n_layers:" + str(c.n_layers))
+    println("n_heads:" + str(c.n_heads))
+    println("n_kv_heads:" + str(c.n_kv_heads))
+    println("head_dim:" + str(c.head_dim))
+    println("vocab_size:" + str(c.vocab_size))
+    println("max_seq_len:" + str(c.max_seq_len))
+    println("is_moe:" + str(m.is_moe))
+    println("expert_count:" + str(c.expert_count))
+    println("expert_used_count:" + str(c.expert_used_count))
+    println("is_mla:" + str(m.is_mla))
+    println("kv_lora_rank:" + str(c.kv_lora_rank))
+    println("is_mamba:" + str(m.is_mamba))
+    if m.is_mamba {
+        println("ssm_inner_size:" + str(c.ssm_inner_size))
+        println("ssm_state_size:" + str(c.ssm_state_size))
+        println("ssm_conv_kernel:" + str(c.ssm_conv_kernel))
+    }
+    println("vision_encoder:" + str(m.vision.active))
+    if m.vision.active {
+        grid := m.vision.cfg.image_size / m.vision.cfg.patch_size
+        println("vision_image_size:" + str(m.vision.cfg.image_size))
+        println("vision_patch_size:" + str(m.vision.cfg.patch_size))
+        println("vision_tokens:" + str(grid * grid))
+    }
+    println("quant:" + qname)
+    println("est_params:" + str(est_params))
+    println("kv_bytes_per_tok_f32:" + str(kv_f32))
+    println("kv_bytes_per_tok_f16:" + str(kv_f16))
+    println("kv_bytes_per_tok_fp8:" + str(kv_fp8))
+    println("load_ms:" + str(load_ns / 1000000))
+    << 0
+}
+
+pub fn run_inspect_json(m &mcore.Model, model_path &string, load_ns int) int {
+    c := &m.cfg
+    $arch := c.arch + ""
+    if arch.len == 0 { arch = "llama_like" }
+    $qname := "f32_or_mixed"
+    if m.is_q4 { qname = "q4_0" } else if m.is_q8 { qname = "q8_0" }
+    dim := c.dim
+    kv_dim := c.kv_dim
+    nl := c.n_layers
+    per_layer_attn := dim * dim + 2 * kv_dim * dim + dim * dim
+    per_layer_ffn := 3 * dim * c.hidden_dim
+    est_params := c.vocab_size * dim * 2 + nl * (per_layer_attn + per_layer_ffn)
+    kv_f32 := 2 * nl * kv_dim * 4
+    kv_f16 := 2 * nl * kv_dim * 2
+    kv_fp8 := 2 * nl * kv_dim
+    $vtok := 0
+    if m.vision.active && m.vision.cfg.patch_size > 0 {
+        grid := m.vision.cfg.image_size / m.vision.cfg.patch_size
+        vtok = grid * grid
+    }
+    out := "{\"path\":" + json.quote(model_path) +
+           ",\"arch\":" + json.quote(&arch) +
+           ",\"dim\":" + str(c.dim) +
+           ",\"hidden_dim\":" + str(c.hidden_dim) +
+           ",\"n_layers\":" + str(c.n_layers) +
+           ",\"n_heads\":" + str(c.n_heads) +
+           ",\"n_kv_heads\":" + str(c.n_kv_heads) +
+           ",\"head_dim\":" + str(c.head_dim) +
+           ",\"vocab_size\":" + str(c.vocab_size) +
+           ",\"max_seq_len\":" + str(c.max_seq_len) +
+           ",\"is_moe\":" + str(m.is_moe) +
+           ",\"expert_count\":" + str(c.expert_count) +
+           ",\"expert_used_count\":" + str(c.expert_used_count) +
+           ",\"is_mla\":" + str(m.is_mla) +
+           ",\"kv_lora_rank\":" + str(c.kv_lora_rank) +
+           ",\"is_mamba\":" + str(m.is_mamba) +
+           ",\"vision_encoder\":" + str(m.vision.active) +
+           ",\"vision_tokens\":" + str(vtok) +
+           ",\"quant\":" + json.quote(&qname) +
+           ",\"est_params\":" + str(est_params) +
+           ",\"kv_bytes_per_tok_f32\":" + str(kv_f32) +
+           ",\"kv_bytes_per_tok_f16\":" + str(kv_f16) +
+           ",\"kv_bytes_per_tok_fp8\":" + str(kv_fp8) +
+           ",\"load_ms\":" + str(load_ns / 1000000) + "}"
+    println(out)
+    << 0
+}
+
+pub fn run_speculative_generation(m &mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+                              sc $&mcore.InferScratch,
+                              d &mcore.Model, dkv $&mcore.PagedKvCache, drow_cache $&[]mcore.ForwardRow,
+                              dsc $&mcore.InferScratch,
+                              prompt_ids &[]int, max_tokens int, sp &mcore.SampleParams,
+                              draft_k int) SpecGenResult {
+    if d.cfg.vocab_size != m.cfg.vocab_size {
+        >> errors.new("draft model vocab_size does not match target model")
+    }
+    $rng := sp.seed
+    $history := spec_copy_ints(prompt_ids)
+    $out_ids := []int{}
+    $out_text := ""
+    $finish_reason := "length"
+    $decode_ns := 0
+    $spec_drafted := 0
+    $spec_accepted := 0
+    no_stops := []string{}
+    t_vocab := m.cfg.vocab_size
+    t_dim := m.cfg.dim
+    $row_x := common.alloc_zeros(t_dim)
+    $row_xb2 := common.alloc_zeros(t_dim)
+    target_metal_full := m.metal.active && m.metal.n_gpu_layers == m.cfg.n_layers && m.metal.has_lm_head
+    draft_metal_full := d.metal.active && d.metal.n_gpu_layers == d.cfg.n_layers && d.metal.has_lm_head
+    pure_greedy := sp.temp_milli == 0 && sp.repeat_penalty_milli == 1000 && sp.presence_penalty_milli == 0 && sp.frequency_penalty_milli == 0
+    t_copy_l := !(target_metal_full && pure_greedy)
+    d_copy_l := !(draft_metal_full && pure_greedy)
+    $vlogits := []f32{}
+    $vtoks := []int{}
+    $v_out_toks := []int{}
+    if target_metal_full {
+        $vcnt_cap := draft_k + 1
+        if vcnt_cap < 2 { vcnt_cap = 2 }
+        if vcnt_cap > mcore.PREFILL_CHUNK { vcnt_cap = mcore.PREFILL_CHUNK }
+        v_out_toks.resize_zero(vcnt_cap)
+        if !pure_greedy {
+            vlogits = common.alloc_zeros(vcnt_cap * t_vocab)
+        }
+    }
+
+    t_pref := time.now()
+    $d_pref_async := false
+    $d_ap := gpu_metal.empty_async_prefill()
+    if d.metal.can_async_prefill_no_logits() && prompt_ids.len > 0 && prompt_ids.len <= 256 {
+        $ap := d.metal.submit_prefill_no_logits(0, prompt_ids, 0, prompt_ids.len, 0) >>> (err) {
+            mcore.kv_free_slot(kv, 0)
+            mcore.kv_free_slot(dkv, 0)
+            >> err
+        }
+        d_ap = ap
+        d_pref_async = true
+    }
+    pref_tok := forward_prefill_batch(m, kv, row_cache, sc, 0, prompt_ids, 0, true, true, t_copy_l) >>> (err) {
+        if d_pref_async { d_ap.close_quiet() }
+        mcore.kv_free_slot(kv, 0)
+        mcore.kv_free_slot(dkv, 0)
+        >> err
+    }
+    if d_pref_async {
+        d_ap.wait() >>> (err) {
+            d_ap.close_quiet()
+            mcore.kv_free_slot(kv, 0)
+            mcore.kv_free_slot(dkv, 0)
+            >> err
+        }
+    } else {
+        _ := forward_prefill_batch(d, dkv, drow_cache, dsc, 0, prompt_ids, 0, true, false, true) >>> (err) {
+            mcore.kv_free_slot(kv, 0)
+            mcore.kv_free_slot(dkv, 0)
+            >> err
+        }
+    }
+    pref_ns := time.since(t_pref)
+
+    $pos := prompt_ids.len
+    $max_ctx := m.cfg.max_seq_len
+    if d.cfg.max_seq_len < max_ctx { max_ctx = d.cfg.max_seq_len }
+    if max_tokens > 0 {
+        $next0 := 0
+        if target_metal_full && pure_greedy {
+            next0 = pref_tok
+        } else if sp.temp_milli > 0 {
+            tp0 := spec_softmax_temp(&sc.logits, t_vocab, sp.temp_milli)
+            next0 = spec_sample_probs(&tp0, spec_lcg_u01($&rng))
+        } else {
+            next0 = sampler.sample_token($&sc.logits, t_vocab, &history, sp.temp_milli, sp.top_k, sp.top_p_milli, sp.min_p_milli, sp.repeat_penalty_milli, sp.presence_penalty_milli, sp.frequency_penalty_milli, $&rng)
+        }
+        if !sp.ignore_eos && mcore.is_eos_token(m, next0) {
+            finish_reason = "stop"
+        } else {
+            p0 := tokenizer.format_piece(m, next0)
+            history.push(next0)
+            out_ids.push(next0)
+            out_text = out_text + p0
+            if trim_stop_sequence($&out_text, &no_stops) {
+                finish_reason = "stop"
+            } else {
+                println("token:0:" + str(next0) + ":" + p0)
+                $cur_tok := next0
+                $stopped := false
+                $has_pending_draft_tok := false
+                $pending_draft_tok := 0
+                t_dec := time.now()
+                while !stopped && out_ids.len < max_tokens && pos < max_ctx {
+                    $k_rem := max_tokens - out_ids.len
+                    $k := draft_k
+                    if k < 1 { k = 1 }
+                    if k > k_rem { k = k_rem }
+                    if k > mcore.PREFILL_CHUNK - 1 { k = mcore.PREFILL_CHUNK - 1 }
+                    if pos + k + 1 > max_ctx { k = max_ctx - pos - 1 }
+                    if k <= 0 {
+                        has_pending_draft_tok = false
+                        $nt := 0
+                        nt_raw := forward_token(m, kv, sc, 0, cur_tok, pos, true, t_copy_l) >>> (err) {
+                            mcore.kv_free_slot(kv, 0)
+                            mcore.kv_free_slot(dkv, 0)
+                            >> err
+                        }
+                        if target_metal_full && pure_greedy {
+                            nt = nt_raw
+                        } else if sp.temp_milli > 0 {
+                            tp := spec_softmax_temp(&sc.logits, t_vocab, sp.temp_milli)
+                            nt = spec_sample_probs(&tp, spec_lcg_u01($&rng))
+                        } else {
+                            nt = sampler.sample_token($&sc.logits, t_vocab, &history, sp.temp_milli, sp.top_k, sp.top_p_milli, sp.min_p_milli, sp.repeat_penalty_milli, sp.presence_penalty_milli, sp.frequency_penalty_milli, $&rng)
+                        }
+                        if !sp.ignore_eos && mcore.is_eos_token(m, nt) {
+                            finish_reason = "stop"
+                        } else {
+                            pc := tokenizer.format_piece(m, nt)
+                            println("token:" + str(out_ids.len) + ":" + str(nt) + ":" + pc)
+                            history.push(nt)
+                            out_ids.push(nt)
+                            out_text = out_text + pc
+                        }
+                        <-
+                    }
+
+                    // 1. Draft k tokens
+                    $cands := []int{}
+                    $d_probs := [][]f64{}
+                    $d_ssm_snaps := []mcore.SsmSlotSnapshot{}
+                    $d_cur := cur_tok
+                    $d_hist := spec_copy_ints(&history)
+                    for step in 0:k {
+                        $ct := 0
+                        if draft_metal_full && pure_greedy && step == 0 && has_pending_draft_tok {
+                            two_toks := [pending_draft_tok, d_cur]
+                            has_pending_draft_tok = false
+                            ct = forward_prefill_batch(d, dkv, drow_cache, dsc, 0, &two_toks, pos - 1, true, true, false) >>> (err) {
+                                mcore.kv_free_slot(kv, 0)
+                                mcore.kv_free_slot(dkv, 0)
+                                >> err
+                            }
+                        } else {
+                            ct_raw := forward_token(d, dkv, dsc, 0, d_cur, pos + step, true, d_copy_l) >>> (err) {
+                                mcore.kv_free_slot(kv, 0)
+                                mcore.kv_free_slot(dkv, 0)
+                                >> err
+                            }
+                            if draft_metal_full && pure_greedy {
+                                ct = ct_raw
+                            } else if sp.temp_milli > 0 {
+                                dp := spec_softmax_temp(&dsc.logits, t_vocab, sp.temp_milli)
+                                ct = spec_sample_probs(&dp, spec_lcg_u01($&rng))
+                                d_probs.push(~dp)
+                            } else {
+                                ct = sampler.sample_token($&dsc.logits, t_vocab, &d_hist, sp.temp_milli, sp.top_k, sp.top_p_milli, sp.min_p_milli, sp.repeat_penalty_milli, sp.presence_penalty_milli, sp.frequency_penalty_milli, $&rng)
+                            }
+                        }
+                        if d.is_mamba {
+                            d_ssm_snaps.push(mcore.kv_snapshot_ssm_slot(dkv, 0))
+                        }
+                        cands.push(ct)
+                        d_hist.push(ct)
+                        d_cur = ct
+                        spec_drafted += 1
+                    }
+
+                    // 2. Target parallel verification over [cur_tok, cands...]
+                    vcnt := k + 1
+                    $t_ssm_pre := mcore.SsmSlotSnapshot{conv: []f32{}, state: []f32{}}
+                    if target_metal_full {
+                        vtoks = []int{}
+                        vtoks.reserve(vcnt)
+                        vtoks.push(cur_tok)
+                        for j in 0:k { vtoks.push(cands[j]) }
+                        use_cpu_emb := !m.metal.has_embed
+                        if use_cpu_emb {
+                            _ := load_embed_row(m, cur_tok, $&sc.x, 0) >>>
+                            for j in 0:k {
+                                _ := load_embed_row(m, cands[j], $&sc.x, (j + 1) * t_dim) >>>
+                            }
+                        }
+                        if vlogits.len < vcnt * t_vocab && !pure_greedy {
+                            vlogits = common.alloc_zeros(vcnt * t_vocab)
+                        }
+                        if v_out_toks.len < vcnt {
+                            v_out_toks.resize_zero(vcnt)
+                        }
+                        unsafe {
+                            $vlog_p := ffi.null()
+                            if !pure_greedy && vlogits.len >= vcnt * t_vocab {
+                                vlog_p = ffi.f32_mut_ptr($&vlogits)
+                            }
+                            _ := m.metal.forward_verify_batch(0, &vtoks, pos, use_cpu_emb, ffi.f32_ptr(&sc.x), vlog_p, !pure_greedy, $&v_out_toks) >>> (err) {
+                                mcore.kv_free_slot(kv, 0)
+                                mcore.kv_free_slot(dkv, 0)
+                                >> err
+                            }
+                        }
+                    } else {
+                        if m.is_mamba {
+                            t_ssm_pre = mcore.kv_snapshot_ssm_slot(kv, 0)
+                        }
+                        _ := load_embed_row(m, cur_tok, $&sc.x, 0) >>>
+                        row_cache[0] = prepare_forward_row(kv, 0, pos) >>> (err) {
+                            mcore.kv_free_slot(kv, 0)
+                            mcore.kv_free_slot(dkv, 0)
+                            >> err
+                        }
+                        for j in 0:k {
+                            _ := load_embed_row(m, cands[j], $&sc.x, (j + 1) * t_dim) >>>
+                            row_cache[j + 1] = prepare_forward_row(kv, 0, pos + j + 1) >>> (err) {
+                                mcore.kv_free_slot(kv, 0)
+                                mcore.kv_free_slot(dkv, 0)
+                                >> err
+                            }
+                        }
+                        _ := forward_rows(m, kv, row_cache, vcnt, 0, vcnt, true, true, $&sc.x, $&sc.xb, $&sc.xb2, $&sc.q, $&sc.k, $&sc.v, $&sc.hb, $&sc.hb2, $&sc.xq, $&sc.xs) >>> (err) {
+                            mcore.kv_free_slot(kv, 0)
+                            mcore.kv_free_slot(dkv, 0)
+                            >> err
+                        }
+                    }
+
+                    // 3. Accept/reject token-by-token
+                    $accepted := 0
+                    $rejected := false
+                    $next_cur := cur_tok
+                    for j in 0:k {
+                        $emit_tok := cands[j]
+                        $acc_ok := false
+                        if target_metal_full && pure_greedy {
+                            t_tok := v_out_toks[j]
+                            if t_tok == emit_tok {
+                                acc_ok = true
+                            } else {
+                                emit_tok = t_tok
+                                rejected = true
+                            }
+                        } else {
+                            if target_metal_full {
+                                unsafe {
+                                    ffi.memcpy(ffi.f32_mut_ptr($&sc.logits), ffi.offset(ffi.f32_ptr(&vlogits), j * t_vocab * 4), t_vocab * 4)
+                                }
+                            } else {
+                                _ := spec_project_row_logits(m, &sc.x, $&sc.xb, &sc.xb2, $&row_x, $&row_xb2, $&sc.xq, $&sc.xs, $&sc.logits, j) >>>
+                            }
+                            if sp.temp_milli > 0 {
+                                tp := spec_softmax_temp(&sc.logits, t_vocab, sp.temp_milli)
+                                pt_c := tp[emit_tok]
+                                pd_c := d_probs[j][emit_tok]
+                                if pd_c <= 0.0 || spec_lcg_u01($&rng) * pd_c >= pt_c {
+                                    $res := []f64{}
+                                    res.reserve(t_vocab)
+                                    $rsum := 0.0
+                                    for vi in 0:t_vocab {
+                                        $df := tp[vi] - d_probs[j][vi]
+                                        if df < 0.0 { df = 0.0 }
+                                        res.push(df)
+                                        rsum += df
+                                    }
+                                    if rsum > 0.0 {
+                                        for vi in 0:t_vocab { res[vi] = res[vi] / rsum }
+                                        emit_tok = spec_sample_probs(&res, spec_lcg_u01($&rng))
+                                    } else {
+                                        emit_tok = sampler.argmax(&sc.logits, t_vocab)
+                                    }
+                                    rejected = true
+                                } else {
+                                    acc_ok = true
+                                }
+                            } else {
+                                t_tok := sampler.sample_token($&sc.logits, t_vocab, &history, sp.temp_milli, sp.top_k, sp.top_p_milli, sp.min_p_milli, sp.repeat_penalty_milli, sp.presence_penalty_milli, sp.frequency_penalty_milli, $&rng)
+                                if t_tok == emit_tok {
+                                    acc_ok = true
+                                } else {
+                                    emit_tok = t_tok
+                                    rejected = true
+                                }
+                            }
+                        }
+                        if acc_ok {
+                            accepted += 1
+                            spec_accepted += 1
+                        }
+                        if !sp.ignore_eos && mcore.is_eos_token(m, emit_tok) {
+                            finish_reason = "stop"
+                            stopped = true
+                            <-
+                        }
+                        pc := tokenizer.format_piece(m, emit_tok)
+                        println("token:" + str(out_ids.len) + ":" + str(emit_tok) + ":" + pc)
+                        history.push(emit_tok)
+                        out_ids.push(emit_tok)
+                        out_text = out_text + pc
+                        next_cur = emit_tok
+                        if out_ids.len >= max_tokens {
+                            finish_reason = "length"
+                            stopped = true
+                            <-
+                        }
+                        if rejected { <- }
+                    }
+
+                    // 4. Optional bonus token if all k drafted tokens were accepted
+                    if !rejected && !stopped && accepted == k && out_ids.len < max_tokens {
+                        $bt := 0
+                        if target_metal_full && pure_greedy {
+                            bt = v_out_toks[k]
+                        } else {
+                            if target_metal_full {
+                                unsafe {
+                                    ffi.memcpy(ffi.f32_mut_ptr($&sc.logits), ffi.offset(ffi.f32_ptr(&vlogits), k * t_vocab * 4), t_vocab * 4)
+                                }
+                            } else {
+                                _ := spec_project_row_logits(m, &sc.x, $&sc.xb, &sc.xb2, $&row_x, $&row_xb2, $&sc.xq, $&sc.xs, $&sc.logits, k) >>>
+                            }
+                            if sp.temp_milli > 0 {
+                                tp_b := spec_softmax_temp(&sc.logits, t_vocab, sp.temp_milli)
+                                bt = spec_sample_probs(&tp_b, spec_lcg_u01($&rng))
+                            } else {
+                                bt = sampler.sample_token($&sc.logits, t_vocab, &history, sp.temp_milli, sp.top_k, sp.top_p_milli, sp.min_p_milli, sp.repeat_penalty_milli, sp.presence_penalty_milli, sp.frequency_penalty_milli, $&rng)
+                            }
+                        }
+                        if !sp.ignore_eos && mcore.is_eos_token(m, bt) {
+                            finish_reason = "stop"
+                            stopped = true
+                        } else {
+                            pc := tokenizer.format_piece(m, bt)
+                            println("token:" + str(out_ids.len) + ":" + str(bt) + ":" + pc)
+                            history.push(bt)
+                            out_ids.push(bt)
+                            out_text = out_text + pc
+                            next_cur = bt
+                            if out_ids.len >= max_tokens {
+                                finish_reason = "length"
+                                stopped = true
+                            }
+                        }
+                    }
+
+                    // 5. Synchronize target & draft KV (and Mamba SSM) caches to new_pos = pos + accepted + 1
+                    new_pos := pos + accepted + 1
+                    if !target_metal_full && new_pos < pos + vcnt {
+                        if m.is_mamba {
+                            mcore.kv_truncate_slot(kv, 0, pos)
+                            mcore.kv_restore_ssm_slot(kv, 0, &t_ssm_pre)
+                            _ := forward_token(m, kv, sc, 0, cur_tok, pos, true, true) >>> (err) {
+                                mcore.kv_free_slot(kv, 0)
+                                mcore.kv_free_slot(dkv, 0)
+                                >> err
+                            }
+                            for rj in 0:accepted {
+                                _ := forward_token(m, kv, sc, 0, cands[rj], pos + 1 + rj, true, true) >>> (err) {
+                                    mcore.kv_free_slot(kv, 0)
+                                    mcore.kv_free_slot(dkv, 0)
+                                    >> err
+                                }
+                            }
+                        } else {
+                            mcore.kv_truncate_slot(kv, 0, new_pos)
+                        }
+                    }
+                    if !stopped {
+                        if accepted < k {
+                            if !draft_metal_full && new_pos < pos + k {
+                                mcore.kv_truncate_slot(dkv, 0, new_pos)
+                            }
+                            if d.is_mamba {
+                                mcore.kv_restore_ssm_slot(dkv, 0, &d_ssm_snaps[accepted])
+                            }
+                        } else {
+                            // Draft has processed pos..pos+k-1; defer cands[k-1] at pos+k to merge with next step=0 when pure_greedy Metal.
+                            if draft_metal_full && pure_greedy && !d.is_mamba {
+                                has_pending_draft_tok = true
+                                pending_draft_tok = cands[k - 1]
+                            } else {
+                                _ := forward_token(d, dkv, dsc, 0, cands[k - 1], pos + k, true, d_copy_l) >>> (err) {
+                                    mcore.kv_free_slot(kv, 0)
+                                    mcore.kv_free_slot(dkv, 0)
+                                    >> err
+                                }
+                            }
+                        }
+                    }
+                    pos = new_pos
+                    cur_tok = next_cur
+                }
+                decode_ns = time.since(t_dec)
+            }
+        }
+    }
+    mcore.kv_free_slot(kv, 0)
+    mcore.kv_free_slot(dkv, 0)
+    << SpecGenResult{
+        out: GenOutput{ids: ~out_ids, text: out_text, finish_reason: finish_reason, prefill_ns: pref_ns, decode_ns: decode_ns},
+        drafted: spec_drafted,
+        accepted: spec_accepted
+    }
+}
+
+
+
+pub fn seq_sum_logp(lrow &[]f32, vocab int, target int) f64 {
+    $mx := f64(lrow[0])
+    for i in 1:vocab {
+        v := f64(lrow[i])
+        if v > mx { mx = v }
+    }
+    $s := 0.0
+    for i in 0:vocab { s += math.exp(f64(lrow[i]) - mx) }
+    << f64(lrow[target]) - (mx + math.log(s))
+}
+
+pub fn spec_copy_ints(src &[]int) []int {
+    $out := []int{}
+    out.reserve(src.len)
+    for i in 0:src.len { out.push(src[i]) }
+    << out
+}
+
+
+pub fn spec_softmax_temp(logits &[]f32, vocab int, temp_milli int) []f64 {
+    $mx := f64(logits[0])
+    for i in 1:vocab {
+        v := f64(logits[i])
+        if v > mx { mx = v }
+    }
+    t_scale := f64(temp_milli) / 1000.0
+    $probs := []f64{}
+    probs.reserve(vocab)
+    $sum_p := 0.0
+    for i in 0:vocab {
+        p := math.exp((f64(logits[i]) - mx) / t_scale)
+        probs.push(p)
+        sum_p += p
+    }
+    if sum_p > 0.0 {
+        for i in 0:vocab { probs[i] = probs[i] / sum_p }
+    } else if vocab > 0 {
+        probs[0] = 1.0
+    }
+    << probs
+}
+
+pub fn spec_lcg_u01(rng $&int) f64 {
+    s := (*rng * 6364136223846793005 + 1442695040888963407) & 0x7fffffffffffffff
+    *rng = s
+    << f64((s >> 16) & 0xffffffff) / 4294967296.0
+}
+
+fn spec_sample_probs(probs &[]f64, u f64) int {
+    $cdf := 0.0
+    for i in 0:probs.len {
+        cdf += probs[i]
+        if cdf >= u { << i }
+    }
+    << 0
+}
+
+fn spec_project_row_logits(m &mcore.Model, x &[]f32, xb $&[]f32, xb2 &[]f32,
+                           row_x $&[]f32, row_xb2 $&[]f32,
+                           xq $&[]i8, xs $&[]f32, logits $&[]f32, row_idx int) int {
+    dim := m.cfg.dim
+    off := row_idx * dim
+    for i in 0:dim {
+        row_x[i] = x[off + i]
+        row_xb2[i] = xb2[off + i]
+    }
+    rmsnorm_add_fused(dim, row_x, row_xb2, &m.final_norm, xb, m.cfg.rms_eps)
+    if (m.lm_head_q4 || m.lm_head_q8) { quantize_q8_0(xb, xq, xs, dim) }
+    _ := matvec_dispatch(m, m.lm_head_q4, m.lm_head_q8, m.lm_head_p4, true, logits, xb, xq, xs, m.lm_head_off, m.cfg.vocab_size, dim) >>>
+    if m.lora.active { apply_lora_rows(logits, xb, 0, 0, 1, m.cfg.vocab_size, dim, &m.lora.lm_head) }
+    sampler.apply_logit_softcap(logits, 0, m.cfg.vocab_size, m.cfg.logit_softcap)
+    << 0
+}

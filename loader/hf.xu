@@ -1,0 +1,693 @@
+@loader
+
+#common
+#encoding/json
+#errors
+#ffi
+#math
+#mcore
+#os
+#os/mmap as mmap
+#strconv
+#tokenizer
+
+struct HfShard {
+    path string
+    data string
+    base int
+    doc json.Doc
+    root int
+}
+
+fn open_hf_shard(path &string) HfShard {
+    data := os.read((*path) + "") >>>
+    if data.len < 8 { >> errors.new("truncated safetensors shard: " + (*path)) }
+    hlen := common.read_u64_le(&data, 0)
+    if hlen <= 0 || hlen > data.len - 8 { >> errors.new("invalid safetensors shard header: " + (*path)) }
+    hstr := data[8:8 + hlen]
+    doc := json.parse(&hstr)
+    if !doc.ok() || !doc.is_dict(doc.root()) { >> errors.new("invalid safetensors JSON: " + (*path)) }
+    root := doc.root()
+    << HfShard{path: (*path) + "", data: ~data, base: 8 + hlen, doc: ~doc, root: root}
+}
+
+fn hf_ensure_shard_loaded(dir &string, shard_name &string,
+                          shards $&[]HfShard, file_to_idx $&map[string]int) int {
+    existing := file_to_idx.get_or(*shard_name, -1)
+    if existing >= 0 { << existing }
+    full_path := (*dir) + "/" + (*shard_name)
+    sh := open_hf_shard(&full_path) >>>
+    idx := shards.len
+    shards.push(~sh)
+    file_to_idx[(*shard_name) + ""] = idx
+    << idx
+}
+
+fn advise_dontneed_quiet(mp &mmap.Mapping, n int) {
+    _ := mp.advise_dontneed(0, n) >>> (_) { << }
+}
+
+fn hf_find_tensor(dir &string, has_index bool, weight_map &map[string]string,
+                  shards $&[]HfShard, file_to_idx $&map[string]int,
+                  cands &[]string, resolved_name $&string) int {
+    for ci in 0:cands.len {
+        cname := &cands[ci]
+        if has_index {
+            sf := weight_map.get_or(*cname, "")
+            if sf.len > 0 {
+                si := hf_ensure_shard_loaded(dir, &sf, shards, file_to_idx) >>> (_) { << -1 }
+                if si >= 0 {
+                    *resolved_name = (*cname) + ""
+                    << si
+                }
+            }
+        } else {
+            for si in 0:shards.len {
+                if shards[si].doc.has(shards[si].root, *cname) {
+                    *resolved_name = (*cname) + ""
+                    << si
+                }
+            }
+        }
+    }
+    << -1
+}
+
+fn hf_find_required_tensor(dir &string, has_index bool, weight_map &map[string]string,
+                           shards $&[]HfShard, file_to_idx $&map[string]int,
+                           cands &[]string, resolved_name $&string) int {
+    si := hf_find_tensor(dir, has_index, weight_map, shards, file_to_idx, cands, resolved_name)
+    if si < 0 {
+        $label := "unknown"
+        if cands.len > 0 { label = cands[0] }
+        >> errors.new("missing HF safetensors tensor: " + label)
+    }
+    << si
+}
+
+fn hf_load_1d(shards &[]HfShard, si int, name &string, expected_len int) []f32 {
+    << load_tensor_slice(&shards[si].data, shards[si].base, &shards[si].doc, shards[si].root, (*name) + "", expected_len) >>>
+}
+
+fn hf_load_2d(shards &[]HfShard, si int, name &string, rows int, cols int,
+              weights $&[]f32, compact $&mcore.CompactWeights) int {
+    << append_tensor(&shards[si].data, shards[si].base, &shards[si].doc, shards[si].root, (*name) + "", rows, cols, weights, compact) >>>
+}
+
+fn load_hf_tokenizer(dir &string, vocab_cap int, vocab $&[]string,
+                     vocab_map $&map[string]int, merges $&map[string]int,
+                     is_gpt2_tok $&bool, cfg $&mcore.ModelConfig, eos_ids $&[]int) {
+    tc_raw := common.try_read_file((*dir) + "/tokenizer_config.json")
+    if tc_raw.len > 0 {
+        tcdoc := json.parse(&tc_raw)
+        if tcdoc.ok() && tcdoc.is_dict(tcdoc.root()) {
+            tcr := tcdoc.root()
+            ct := common.doc_str_or(&tcdoc, tcr, "chat_template", "")
+            if ct.len > 0 { cfg.chat_template = ct }
+        }
+    }
+    tok_raw := common.try_read_file((*dir) + "/tokenizer.json")
+    if tok_raw.len == 0 { << }
+    doc := json.parse(&tok_raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << }
+    root := doc.root()
+    $entries_p := []string{}
+    $entries_id := []int{}
+    $max_id := vocab_cap - 1
+
+    if doc.has(root, "model") {
+        mn := doc.get(root, "model") >>> (_) { << }
+        if doc.is_dict(mn) && doc.has(mn, "vocab") {
+            vn := doc.get(mn, "vocab") >>> (_) { << }
+            if doc.is_dict(vn) {
+                vkeys := doc.dict_keys(vn)
+                for ki in 0:vkeys.len {
+                    k := vkeys[ki]
+                    tid := common.doc_int_or(&doc, vn, k + "", -1)
+                    if tid >= 0 {
+                        entries_p.push(k + "")
+                        entries_id.push(tid)
+                        if tid > max_id { max_id = tid }
+                    }
+                }
+            }
+        }
+        if doc.is_dict(mn) && doc.has(mn, "merges") {
+            mg := doc.get(mn, "merges") >>> (_) { << }
+            if doc.is_list(mg) {
+                mc := doc.count(mg)
+                for mi in 0:mc {
+                    item := doc.at(mg, mi) >>> (_) { -> }
+                    $mstr := ""
+                    if doc.is_string(item) {
+                        mstr = doc.as_string(item) >>> (_) { -> }
+                    } else if doc.is_list(item) && doc.count(item) == 2 {
+                        p0n := doc.at(item, 0) >>> (_) { -> }
+                        p1n := doc.at(item, 1) >>> (_) { -> }
+                        if doc.is_string(p0n) && doc.is_string(p1n) {
+                            a := doc.as_string(p0n) >>> (_) { -> }
+                            b := doc.as_string(p1n) >>> (_) { -> }
+                            mstr = a + " " + b
+                        }
+                    }
+                    if mstr.len > 0 && merges.get_or(mstr, -1) < 0 {
+                        merges[mstr] = mi
+                    }
+                }
+            }
+        }
+    }
+    if doc.has(root, "added_tokens") {
+        at := doc.get(root, "added_tokens") >>> (_) { << }
+        if doc.is_list(at) {
+            ac := doc.count(at)
+            for ai in 0:ac {
+                item := doc.at(at, ai) >>> (_) { -> }
+                if !doc.is_dict(item) { -> }
+                tid := common.doc_int_or(&doc, item, "id", -1)
+                cstr := common.doc_str_or(&doc, item, "content", "")
+                if tid >= 0 && cstr.len > 0 {
+                    entries_p.push(cstr)
+                    entries_id.push(tid)
+                    if tid > max_id { max_id = tid }
+                }
+            }
+        }
+    }
+    need_len := max_id + 1
+    if need_len > 0 {
+        vocab.reserve(need_len)
+        for _ in 0:need_len { vocab.push("") }
+        for ei in 0:entries_p.len {
+            tid := entries_id[ei]
+            piece := &entries_p[ei]
+            if tid >= 0 && tid < need_len {
+                vocab[tid] = (*piece) + ""
+                if vocab_map.get_or(*piece, -1) < 0 {
+                    vocab_map[(*piece) + ""] = tid
+                }
+                if piece.len >= 2 && (piece[0] & 255) == 196 && (piece[1] & 255) == 160 {
+                    *is_gpt2_tok = true
+                }
+            }
+        }
+    }
+    _ := eos_ids
+}
+
+fn hf_parse_eos_ids(cdoc &json.Doc, cr int, eos_id $&int, eos_ids $&[]int) {
+    if !cdoc.has(cr, "eos_token_id") { << }
+    en := cdoc.get(cr, "eos_token_id") >>> (_) { << }
+    if cdoc.is_number(en) {
+        ev := cdoc.as_int(en) >>> (_) { << }
+        *eos_id = ev
+        mcore.push_unique_id(eos_ids, ev)
+    } else if cdoc.is_list(en) {
+        for ei in 0:cdoc.count(en) {
+            it := cdoc.at(en, ei) >>> (_) { -> }
+            if cdoc.is_number(it) {
+                ev := cdoc.as_int(it) >>> (_) { -> }
+                if ei == 0 { *eos_id = ev }
+                mcore.push_unique_id(eos_ids, ev)
+            }
+        }
+    }
+}
+
+fn hf_parse_rope_scaling(cdoc &json.Doc, cr int, rope_st $&string, rope_scale $&f64,
+                         rope_orig $&int, rope_bf $&f64, rope_bs $&f64, rope_af $&f64) {
+    if !cdoc.has(cr, "rope_scaling") { << }
+    rs := cdoc.get(cr, "rope_scaling") >>> (_) { << }
+    if !cdoc.is_dict(rs) { << }
+    $rt := common.doc_str_or(cdoc, rs, "rope_type", "")
+    if rt.len == 0 { rt = common.doc_str_or(cdoc, rs, "type", "") }
+    *rope_st = rt
+    *rope_scale = common.doc_f64_or(cdoc, rs, "factor", 1.0)
+    *rope_orig = common.doc_int_or(cdoc, rs, "original_max_position_embeddings", 0)
+    *rope_bf = common.doc_f64_or(cdoc, rs, "beta_fast", 32.0)
+    *rope_bs = common.doc_f64_or(cdoc, rs, "beta_slow", 1.0)
+    $af := common.doc_f64_or(cdoc, rs, "attention_factor", 0.0)
+    if af <= 0.0 { af = common.doc_f64_or(cdoc, rs, "mscale", 0.0) }
+    *rope_af = af
+}
+
+fn load_model_hf_dir(dir &string, cfg_text &string, ctx_limit int) mcore.Model {
+    cdoc := json.parse(cfg_text)
+    if !cdoc.ok() || !cdoc.is_dict(cdoc.root()) {
+        >> errors.new("invalid HuggingFace config.json")
+    }
+    cr := cdoc.root()
+    dim := common.doc_int_or(&cdoc, cr, "hidden_size", 0)
+    $hidden_dim := common.doc_int_or(&cdoc, cr, "intermediate_size", 0)
+    n_layers := common.doc_int_or(&cdoc, cr, "num_hidden_layers", 0)
+    n_heads := common.doc_int_or(&cdoc, cr, "num_attention_heads", 0)
+    n_kv_heads := common.doc_int_or(&cdoc, cr, "num_key_value_heads", n_heads)
+    head_dim_raw := common.doc_int_or(&cdoc, cr, "head_dim", 0)
+    $head_dim := head_dim_raw
+    if head_dim <= 0 && n_heads > 0 { head_dim = dim / n_heads }
+    vocab_size := common.doc_int_or(&cdoc, cr, "vocab_size", 0)
+    $max_seq_len := common.doc_int_or(&cdoc, cr, "max_position_embeddings", 2048)
+    if ctx_limit > 0 && max_seq_len > ctx_limit { max_seq_len = ctx_limit }
+    rope_theta := common.doc_f64_or(&cdoc, cr, "rope_theta", 10000.0)
+    rms_eps := common.doc_f64_or(&cdoc, cr, "rms_norm_eps", 0.00001)
+    tie_emb := common.doc_bool_or(&cdoc, cr, "tie_word_embeddings", false)
+    arch := common.doc_str_or(&cdoc, cr, "model_type", "")
+    bos_id := common.doc_int_or(&cdoc, cr, "bos_token_id", -1)
+    $eos_id := 2
+    $eos_ids := []int{}
+    hf_parse_eos_ids(&cdoc, cr, $&eos_id, $&eos_ids)
+    if eos_ids.len == 0 { eos_ids.push(2) }
+    sliding_window := common.doc_int_or(&cdoc, cr, "sliding_window", 0)
+    attn_softcap := common.doc_f64_or(&cdoc, cr, "attn_logit_softcapping", 0.0)
+    final_softcap := common.doc_f64_or(&cdoc, cr, "final_logit_softcapping", 0.0)
+    hact := common.doc_str_or(&cdoc, cr, "hidden_act", "")
+    use_geglu := hact == "gelu_pytorch_tanh" || hact == "gelu"
+
+    $expert_count := common.doc_int_or(&cdoc, cr, "num_local_experts", 0)
+    if expert_count <= 0 { expert_count = common.doc_int_or(&cdoc, cr, "n_routed_experts", 0) }
+    $expert_used := common.doc_int_or(&cdoc, cr, "num_experts_per_tok", 0)
+    if expert_count > 0 && expert_used <= 0 { expert_used = 1 }
+    $exp_hidden := common.doc_int_or(&cdoc, cr, "moe_intermediate_size", 0)
+    if expert_count > 0 && exp_hidden <= 0 { exp_hidden = hidden_dim }
+    if hidden_dim <= 0 && exp_hidden > 0 { hidden_dim = exp_hidden }
+    sh_count := common.doc_int_or(&cdoc, cr, "n_shared_experts", 0)
+    $sh_hidden := 0
+    if sh_count > 0 { sh_hidden = sh_count * exp_hidden }
+    sf_str := common.doc_str_or(&cdoc, cr, "scoring_func", "softmax")
+    $exp_gating := 1
+    if sf_str == "sigmoid" { exp_gating = 2 }
+    $exp_norm := common.doc_bool_or(&cdoc, cr, "norm_topk_prob", true)
+    exp_scale := common.doc_f64_or(&cdoc, cr, "routed_scaling_factor", 1.0)
+
+    $rope_scale := 1.0
+    $rope_st := ""
+    $rope_orig := 0
+    $rope_bf := 32.0
+    $rope_bs := 1.0
+    $rope_af := 0.0
+    hf_parse_rope_scaling(&cdoc, cr, $&rope_st, $&rope_scale, $&rope_orig, $&rope_bf, $&rope_bs, $&rope_af)
+
+    if dim <= 0 || hidden_dim <= 0 || n_layers <= 0 || n_heads <= 0 || vocab_size <= 0 {
+        >> errors.new("incomplete HF config.json dimensions")
+    }
+    kv_dim := n_kv_heads * head_dim
+    $embed_scale := f32(1.0)
+    if arch == "gemma" || arch == "gemma2" { embed_scale = f32(math.sqrt(f64(dim))) }
+
+    $has_index := false
+    $weight_map := map[string]string{}
+    $shards := []HfShard{}
+    $file_to_idx := map[string]int{}
+    idx_raw := common.try_read_file((*dir) + "/model.safetensors.index.json")
+    if idx_raw.len > 0 {
+        idoc := json.parse(&idx_raw)
+        if !idoc.ok() || !idoc.is_dict(idoc.root()) { >> errors.new("invalid model.safetensors.index.json") }
+        ir := idoc.root()
+        if idoc.has(ir, "weight_map") {
+            wn := idoc.get(ir, "weight_map") >>>
+            if idoc.is_dict(wn) {
+                has_index = true
+                wkeys := idoc.dict_keys(wn)
+                for ki in 0:wkeys.len {
+                    tk := wkeys[ki]
+                    sv := common.doc_str_or(&idoc, wn, tk + "", "")
+                    if sv.len > 0 { weight_map[tk + ""] = sv }
+                }
+            }
+        }
+    }
+    if !has_index {
+        single_path := (*dir) + "/model.safetensors"
+        sh0 := open_hf_shard(&single_path) >>>
+        shards.push(~sh0)
+        file_to_idx["model.safetensors"] = 0
+    }
+
+    $weights := []f32{}
+    $compact := mcore.empty_compact_weights()
+    $rname := ""
+    emb_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &["model.embed_tokens.weight", "embed_tokens.weight"], $&rname) >>>
+    embed_off := hf_load_2d(&shards, emb_si, &rname, vocab_size, dim, $&weights, $&compact) >>>
+
+    $wq_off := []int{}
+    $wk_off := []int{}
+    $wv_off := []int{}
+    $wo_off := []int{}
+    $w1_off := []int{}
+    $w2_off := []int{}
+    $w3_off := []int{}
+    $is_moe := expert_count > 0
+    $moe_layer := []bool{}
+    $moe_gate_inp_off := []int{}
+    $moe_exp_probs_bias := [][]f32{}
+    $moe_w1_off := [][]int{}
+    $moe_w2_off := [][]int{}
+    $moe_w3_off := [][]int{}
+    $moe_has_shared := []bool{}
+    $moe_sh_w1_off := []int{}
+    $moe_sh_w2_off := []int{}
+    $moe_sh_w3_off := []int{}
+    $moe_has_sh_gate := []bool{}
+    $moe_sh_gate_inp_off := []int{}
+    $bq := [][]f32{}
+    $bk := [][]f32{}
+    $bv := [][]f32{}
+    $q_norms := [][]f32{}
+    $k_norms := [][]f32{}
+    $post_attn_norms := [][]f32{}
+    $post_ffn_norms := [][]f32{}
+    $attn_norms := [][]f32{}
+    $ffn_norms := [][]f32{}
+    $has_qkv_bias := false
+    $has_qk_norm := false
+    $has_post_norms := false
+
+    for l in 0:n_layers {
+        mp := "model.layers." + str(l) + "."
+        lp := "layers." + str(l) + "."
+        an_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "input_layernorm.weight", lp + "input_layernorm.weight"], $&rname) >>>
+        attn_norms.push(hf_load_1d(&shards, an_si, &rname, dim) >>>)
+        fn_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "post_attention_layernorm.weight", lp + "post_attention_layernorm.weight"], $&rname) >>>
+        ffn_norms.push(hf_load_1d(&shards, fn_si, &rname, dim) >>>)
+
+        q_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "self_attn.q_proj.weight", lp + "self_attn.q_proj.weight"], $&rname) >>>
+        wq_off.push(hf_load_2d(&shards, q_si, &rname, n_heads * head_dim, dim, $&weights, $&compact) >>>)
+        k_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "self_attn.k_proj.weight", lp + "self_attn.k_proj.weight"], $&rname) >>>
+        wk_off.push(hf_load_2d(&shards, k_si, &rname, kv_dim, dim, $&weights, $&compact) >>>)
+        v_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "self_attn.v_proj.weight", lp + "self_attn.v_proj.weight"], $&rname) >>>
+        wv_off.push(hf_load_2d(&shards, v_si, &rname, kv_dim, dim, $&weights, $&compact) >>>)
+        o_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "self_attn.o_proj.weight", lp + "self_attn.o_proj.weight"], $&rname) >>>
+        wo_off.push(hf_load_2d(&shards, o_si, &rname, dim, n_heads * head_dim, $&weights, $&compact) >>>)
+
+        $qbn := ""
+        $kbn := ""
+        $vbn := ""
+        qbsi := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "self_attn.q_proj.bias", lp + "self_attn.q_proj.bias"], $&qbn)
+        kbsi := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "self_attn.k_proj.bias", lp + "self_attn.k_proj.bias"], $&kbn)
+        vbsi := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "self_attn.v_proj.bias", lp + "self_attn.v_proj.bias"], $&vbn)
+        if qbsi >= 0 && kbsi >= 0 && vbsi >= 0 {
+            if !has_qkv_bias {
+                has_qkv_bias = true
+                for _ in 0:l {
+                    bq.push(common.alloc_zeros(dim))
+                    bk.push(common.alloc_zeros(kv_dim))
+                    bv.push(common.alloc_zeros(kv_dim))
+                }
+            }
+            bq.push(hf_load_1d(&shards, qbsi, &qbn, dim) >>>)
+            bk.push(hf_load_1d(&shards, kbsi, &kbn, kv_dim) >>>)
+            bv.push(hf_load_1d(&shards, vbsi, &vbn, kv_dim) >>>)
+        } else if has_qkv_bias {
+            bq.push(common.alloc_zeros(dim))
+            bk.push(common.alloc_zeros(kv_dim))
+            bv.push(common.alloc_zeros(kv_dim))
+        }
+
+        $qnn := ""
+        $knn := ""
+        qnsi := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "self_attn.q_norm.weight", lp + "self_attn.q_norm.weight"], $&qnn)
+        knsi := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "self_attn.k_norm.weight", lp + "self_attn.k_norm.weight"], $&knn)
+        if qnsi >= 0 && knsi >= 0 {
+            if !has_qk_norm {
+                has_qk_norm = true
+                for _ in 0:l {
+                    $o := []f32{}
+                    for _ in 0:head_dim { o.push(f32(1.0)) }
+                    q_norms.push(~o)
+                    $ok := []f32{}
+                    for _ in 0:head_dim { ok.push(f32(1.0)) }
+                    k_norms.push(~ok)
+                }
+            }
+            q_norms.push(hf_load_1d(&shards, qnsi, &qnn, head_dim) >>>)
+            k_norms.push(hf_load_1d(&shards, knsi, &knn, head_dim) >>>)
+        } else if has_qk_norm {
+            $o := []f32{}
+            for _ in 0:head_dim { o.push(f32(1.0)) }
+            q_norms.push(~o)
+            $ok := []f32{}
+            for _ in 0:head_dim { ok.push(f32(1.0)) }
+            k_norms.push(~ok)
+        }
+
+        $pan_n := ""
+        $pfn_n := ""
+        pan_si := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "post_attention_layernorm.weight", lp + "post_attention_layernorm.weight"], $&pan_n)
+        pfn_si := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "post_feedforward_layernorm.weight", lp + "post_feedforward_layernorm.weight"], $&pfn_n)
+        if pfn_si >= 0 {
+            if !has_post_norms {
+                has_post_norms = true
+                for _ in 0:l {
+                    $o1 := []f32{}
+                    $o2 := []f32{}
+                    for _ in 0:dim {
+                        o1.push(f32(1.0))
+                        o2.push(f32(1.0))
+                    }
+                    post_attn_norms.push(~o1)
+                    post_ffn_norms.push(~o2)
+                }
+            }
+            post_attn_norms.push(hf_load_1d(&shards, pan_si, &pan_n, dim) >>>)
+            post_ffn_norms.push(hf_load_1d(&shards, pfn_si, &pfn_n, dim) >>>)
+        } else if has_post_norms {
+            $o1 := []f32{}
+            $o2 := []f32{}
+            for _ in 0:dim {
+                o1.push(f32(1.0))
+                o2.push(f32(1.0))
+            }
+            post_attn_norms.push(~o1)
+            post_ffn_norms.push(~o2)
+        }
+
+        $rn := ""
+        gate_si := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "mlp.gate.weight", lp + "mlp.gate.weight", mp + "block_sparse_moe.gate.weight", lp + "block_sparse_moe.gate.weight"], $&rn)
+        if expert_count > 0 && gate_si >= 0 {
+            moe_layer.push(true)
+            moe_gate_inp_off.push(hf_load_2d(&shards, gate_si, &rn, expert_count, dim, $&weights, $&compact) >>>)
+            $bn := ""
+            bsi := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "mlp.gate.e_score_correction_bias", lp + "mlp.gate.e_score_correction_bias"], $&bn)
+            if bsi >= 0 { moe_exp_probs_bias.push(hf_load_1d(&shards, bsi, &bn, expert_count) >>>) }
+            else { moe_exp_probs_bias.push([]f32{}) }
+            $ew1 := []int{}
+            $ew2 := []int{}
+            $ew3 := []int{}
+            for e in 0:expert_count {
+                es := str(e)
+                e1_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "mlp.experts." + es + ".gate_proj.weight", mp + "block_sparse_moe.experts." + es + ".w1.weight", lp + "mlp.experts." + es + ".gate_proj.weight"], $&rn) >>>
+                ew1.push(hf_load_2d(&shards, e1_si, &rn, exp_hidden, dim, $&weights, $&compact) >>>)
+                e3_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "mlp.experts." + es + ".up_proj.weight", mp + "block_sparse_moe.experts." + es + ".w3.weight", lp + "mlp.experts." + es + ".up_proj.weight"], $&rn) >>>
+                ew3.push(hf_load_2d(&shards, e3_si, &rn, exp_hidden, dim, $&weights, $&compact) >>>)
+                e2_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "mlp.experts." + es + ".down_proj.weight", mp + "block_sparse_moe.experts." + es + ".w2.weight", lp + "mlp.experts." + es + ".down_proj.weight"], $&rn) >>>
+                ew2.push(hf_load_2d(&shards, e2_si, &rn, dim, exp_hidden, $&weights, $&compact) >>>)
+            }
+            moe_w1_off.push(~ew1)
+            moe_w3_off.push(~ew3)
+            moe_w2_off.push(~ew2)
+            $sn1 := ""
+            $sn2 := ""
+            $sn3 := ""
+            s1 := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "mlp.shared_expert.gate_proj.weight", mp + "mlp.shared_experts.gate_proj.weight"], $&sn1)
+            s3 := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "mlp.shared_expert.up_proj.weight", mp + "mlp.shared_experts.up_proj.weight"], $&sn3)
+            s2 := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "mlp.shared_expert.down_proj.weight", mp + "mlp.shared_experts.down_proj.weight"], $&sn2)
+            if sh_hidden > 0 && s1 >= 0 && s3 >= 0 && s2 >= 0 {
+                moe_has_shared.push(true)
+                moe_sh_w1_off.push(hf_load_2d(&shards, s1, &sn1, sh_hidden, dim, $&weights, $&compact) >>>)
+                moe_sh_w3_off.push(hf_load_2d(&shards, s3, &sn3, sh_hidden, dim, $&weights, $&compact) >>>)
+                moe_sh_w2_off.push(hf_load_2d(&shards, s2, &sn2, dim, sh_hidden, $&weights, $&compact) >>>)
+                $sgn := ""
+                sgs := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "mlp.shared_expert_gate.weight"], $&sgn)
+                if sgs >= 0 {
+                    moe_has_sh_gate.push(true)
+                    moe_sh_gate_inp_off.push(hf_load_2d(&shards, sgs, &sgn, 1, dim, $&weights, $&compact) >>>)
+                } else {
+                    moe_has_sh_gate.push(false)
+                    moe_sh_gate_inp_off.push(0)
+                }
+            } else {
+                moe_has_shared.push(false)
+                moe_sh_w1_off.push(0)
+                moe_sh_w2_off.push(0)
+                moe_sh_w3_off.push(0)
+                moe_has_sh_gate.push(false)
+                moe_sh_gate_inp_off.push(0)
+            }
+            w1_off.push(0)
+            w2_off.push(0)
+            w3_off.push(0)
+        } else {
+            g_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "mlp.gate_proj.weight", lp + "mlp.gate_proj.weight"], $&rn) >>>
+            w1_off.push(hf_load_2d(&shards, g_si, &rn, hidden_dim, dim, $&weights, $&compact) >>>)
+            u_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "mlp.up_proj.weight", lp + "mlp.up_proj.weight"], $&rn) >>>
+            w3_off.push(hf_load_2d(&shards, u_si, &rn, hidden_dim, dim, $&weights, $&compact) >>>)
+            d_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &[mp + "mlp.down_proj.weight", lp + "mlp.down_proj.weight"], $&rn) >>>
+            w2_off.push(hf_load_2d(&shards, d_si, &rn, dim, hidden_dim, $&weights, $&compact) >>>)
+            if is_moe {
+                moe_layer.push(false)
+                moe_gate_inp_off.push(0)
+                moe_exp_probs_bias.push([]f32{})
+                moe_w1_off.push([]int{})
+                moe_w2_off.push([]int{})
+                moe_w3_off.push([]int{})
+                moe_has_shared.push(false)
+                moe_sh_w1_off.push(0)
+                moe_sh_w2_off.push(0)
+                moe_sh_w3_off.push(0)
+                moe_has_sh_gate.push(false)
+                moe_sh_gate_inp_off.push(0)
+            }
+        }
+    }
+
+    fn_si := hf_find_required_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &["model.norm.weight", "norm.weight"], $&rname) >>>
+    final_norm := hf_load_1d(&shards, fn_si, &rname, dim) >>>
+    $lm_head_off := embed_off
+    if !tie_emb {
+        $lmn := ""
+        lm_si := hf_find_tensor(dir, has_index, &weight_map, $&shards, $&file_to_idx, &["lm_head.weight"], $&lmn)
+        if lm_si >= 0 {
+            lm_head_off = hf_load_2d(&shards, lm_si, &lmn, vocab_size, dim, $&weights, $&compact) >>>
+        }
+    }
+
+    $cfg := mcore.default_model_config()
+    cfg.dim = dim
+    cfg.hidden_dim = hidden_dim
+    cfg.n_layers = n_layers
+    cfg.n_heads = n_heads
+    cfg.n_kv_heads = n_kv_heads
+    cfg.head_dim = head_dim
+    cfg.kv_dim = kv_dim
+    cfg.vocab_size = vocab_size
+    cfg.max_seq_len = max_seq_len
+    cfg.rope_theta = rope_theta
+    cfg.rope_freq_scale = rope_scale
+    cfg.rope_dim = head_dim
+    cfg.rope_scaling_type = rope_st
+    cfg.rope_yarn_orig_ctx = rope_orig
+    cfg.rope_yarn_beta_fast = rope_bf
+    cfg.rope_yarn_beta_slow = rope_bs
+    cfg.rope_yarn_attn_factor = rope_af
+    cfg.sliding_window = sliding_window
+    cfg.attn_logit_softcap = attn_softcap
+    cfg.logit_softcap = final_softcap
+    cfg.use_geglu = use_geglu
+    cfg.expert_count = expert_count
+    cfg.expert_used_count = expert_used
+    cfg.expert_hidden_dim = exp_hidden
+    cfg.shared_expert_count = sh_count
+    cfg.shared_expert_hidden_dim = sh_hidden
+    cfg.expert_gating_func = exp_gating
+    cfg.expert_weights_norm = exp_norm
+    cfg.expert_weights_scale = exp_scale
+    cfg.qk_rope_head_dim = head_dim
+    cfg.v_head_dim = head_dim
+    cfg.q_dim = dim
+    cfg.embed_scale = embed_scale
+    cfg.rms_eps = rms_eps
+    cfg.bos_token_id = bos_id
+    cfg.eos_token_id = eos_id
+    cfg.arch = arch
+    $vocab := []string{}
+    $vocab_map := map[string]int{}
+    $bpe_merges := map[string]int{}
+    $is_gpt2 := false
+    load_hf_tokenizer(dir, vocab_size, $&vocab, $&vocab_map, $&bpe_merges, $&is_gpt2, $&cfg, $&eos_ids)
+    cfg.is_gpt2_tok = is_gpt2
+    mcore.push_unique_id($&eos_ids, vocab_map.get_or("<|im_end|>", -1))
+    mcore.push_unique_id($&eos_ids, vocab_map.get_or("<|eot_id|>", -1))
+    mcore.push_unique_id($&eos_ids, vocab_map.get_or("<end_of_turn>", -1))
+    tmpl_kind := tokenizer.detect_chat_template_kind(&cfg, &vocab_map)
+
+    $rope_cos := []f32{}
+    $rope_sin := []f32{}
+    mcore.build_rope_tables(cfg.rope_dim, cfg.max_seq_len, cfg.rope_theta, cfg.rope_freq_scale, cfg.rope_scaling_type, cfg.rope_yarn_orig_ctx, cfg.rope_yarn_beta_fast, cfg.rope_yarn_beta_slow, cfg.rope_yarn_attn_factor, $&rope_cos, $&rope_sin)
+
+    $m := mcore.empty_model(cfg)
+    m.has_qkv_bias = has_qkv_bias
+    m.has_qk_norm = has_qk_norm
+    m.has_post_norms = has_post_norms
+    m.is_moe = is_moe
+    m.chat_template_kind = tmpl_kind
+    m.eos_ids = eos_ids
+    m.weights = weights
+    m.compact_weights = compact
+    m.embed_off = embed_off
+    m.lm_head_off = lm_head_off
+    m.wq_off = wq_off
+    m.wk_off = wk_off
+    m.wv_off = wv_off
+    m.wo_off = wo_off
+    m.w1_off = w1_off
+    m.w2_off = w2_off
+    m.w3_off = w3_off
+    m.moe_layer = moe_layer
+    m.moe_gate_inp_off = moe_gate_inp_off
+    m.moe_exp_probs_bias = moe_exp_probs_bias
+    m.moe_w1_off = moe_w1_off
+    m.moe_w2_off = moe_w2_off
+    m.moe_w3_off = moe_w3_off
+    m.moe_has_shared = moe_has_shared
+    m.moe_sh_w1_off = moe_sh_w1_off
+    m.moe_sh_w2_off = moe_sh_w2_off
+    m.moe_sh_w3_off = moe_sh_w3_off
+    m.moe_has_sh_gate = moe_has_sh_gate
+    m.moe_sh_gate_inp_off = moe_sh_gate_inp_off
+    m.bq = bq
+    m.bk = bk
+    m.bv = bv
+    m.q_norms = q_norms
+    m.k_norms = k_norms
+    m.post_attn_norms = post_attn_norms
+    m.post_ffn_norms = post_ffn_norms
+    m.attn_norms = attn_norms
+    m.ffn_norms = ffn_norms
+    m.final_norm = final_norm
+    m.rope_cos = rope_cos
+    m.rope_sin = rope_sin
+    m.vocab = vocab
+    m.vocab_map = vocab_map
+    m.bpe_merges = bpe_merges
+    << m
+}
+
+pub fn load_model(path string, ctx_limit int, use_p4 bool) mcore.Model {
+    cfg_raw := common.try_read_file(path + "/config.json")
+    if cfg_raw.len > 0 {
+        << load_model_hf_dir(&path, &cfg_raw, ctx_limit) >>>
+    }
+    path_copy := path + ""
+    $f := os.open(path) >>>
+    head := f.read(4) >>> (err) {
+        _ := f.close() >>>
+        >> err
+    }
+    if head.len == 4 && head[0] == 71 && head[1] == 71 && head[2] == 85 && head[3] == 70 {
+        _ := f.seek(0, os.SEEK_SET) >>> (err) {
+            _ := f.close() >>>
+            >> err
+        }
+        $maps := []mmap.Mapping{}
+        $gm := mcore.GgufMap{ptr: ffi.null(), len: 0}
+        if mcore.open_mmap_into(path_copy, $&maps) {
+            unsafe { gm.ptr = maps[0].raw_ptr() }
+            gm.len = maps[0].len()
+        }
+        $m := load_model_gguf_file(&f, &gm, ctx_limit, use_p4) >>> (err) {
+            _ := f.close() >>>
+            >> err
+        }
+        _ := f.close() >>>
+        m.compact_weights.mappings = maps
+        m.source_path = path_copy
+        << m
+    }
+    _ := f.close() >>>
+    $st_maps := []mmap.Mapping{}
+    if mcore.open_mmap_into(path_copy, $&st_maps) {
+        << load_model_safetensors_mmap(st_maps, ctx_limit) >>>
+    }
+    data := os.read(path_copy) >>>
+    << load_model_safetensors(&data, ctx_limit) >>>
+}

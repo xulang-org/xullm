@@ -8,7 +8,17 @@
 
 ## 模块结构
 
-- [main.xu](main.xu)：主入口（`@main`）、模型加载器（GGUF / SafeTensors / HF 分片目录）、Paged KV Cache、SIMD/融合前向核、多线程 CPU 线程池（`--threads N`）、连续批处理 HTTP/SSE 服务、LoRA/DPO/GRPO/RLVR/蒸馏训练器、投机解码与困惑度评测。
+- [main.xu](main.xu)：极简 `@main` 入口，直接委托 `cli.run()`。
+- [common/](common/)（`@common`）：零内部依赖叶子包，提供小端二进制读写、文本/JSON 辅助与 GGUF 元数据常量与跳过/读取工具（`binary.xu`、`text.xu`、`gguf_io.xu`）。
+- [mcore/](mcore/)（`@mcore`）：模型配置与核心数据结构、支持 Mamba 快照的 Paged KV Cache、复用 `InferScratch` 与 RoPE/YaRN 旋转表构建（`types.xu`、`kv.xu`、`scratch.xu`、`rope.xu`）。
+- [tokenizer/](tokenizer/)（`@tokenizer`）与 [sampler/](sampler/)（`@sampler`）：SentencePiece/GPT-2 BPE 分词、工具调用/`<think>` 标签解析、对话模板（ChatML/Llama-3/Gemma/Gemma-4/Mistral）、采样、logit bias/softcap、JSON 状态约束与 logprobs。
+- [engine/](engine/)（`@engine`）：保留 9 个 MIR `--tensor-fusion` 热路径算子（`kernels.xu`）、CPU/紧致权重分发（`dispatch.xu`）、Transformer/MoE/MLA/Mamba/Gemma-4 前向（`forward.xu`）、预填充与连续批处理（`batch.xu`）、生成/困惑度/检视/投机解码（`generate.xu`）。
+- [loader/](loader/)（`@loader`）：统一的 SafeTensors/mmap 加载器（`safetensors.xu`）、模块化 GGUF v2/v3 流式加载（`gguf_header.xu`、`gguf.xu`）、HF 分片目录加载（`hf.xu`）、LoRA 加载与合并（`lora.xu`）及分阶段 Metal 初始化与流式规划（`metal_init.xu`）。
+- [serve/](serve/)（`@serve`）：HTTP/SSE 连接循环（`http.xu`）、零依赖内置 Web Chat UI（`webui.xu`）、OpenAI/Anthropic/Responses/Ollama 协议解析与输出格式化（`protocol.xu`）、基于 `ServeSlot` 的连续批处理调度器（`scheduler.xu`）。
+- [train/](train/)（`@train`）：共享 `LoraTrainCtx`（`common.xu`）及 SFT（`sft.xu`）、DPO（`dpo.xu`）、GRPO/RLVR（`rl.xu`）、蒸馏（`distill.xu`）训练器。
+- [cli/](cli/)（`@cli`）：命令帮助（`help.xu`）、支持浮点采样参数与拼写纠错的 `CliOptions` 解析器（`options.xu`）、`run`/`chat` 交互式 REPL（`chat.xu`）与分命令执行器（`commands.xu`）。
+- [gpu_metal/](gpu_metal/)（`@gpu_metal`）：零内部依赖的 Apple Metal 后端（`mod.xu`、`encode.xu`、`forward.xu`、`shaders.xu`、`stream.xu`）。
+- [mt/mod.xu](mt/mod.xu)（`@mt`）：零内部依赖的多线程 CPU 辅助模块。
 - [vision/mod.xu](vision/mod.xu)（`@vision`）：`--mmproj` ViT+MLP 视觉编码器，支持 SafeTensors 投影器与 `mmproj.gguf`（`F32`/`F16`/`BF16`），支持 PNG、JPEG、PPM、24 位 BMP、base64 `data:` URI、`http(s)://` URL 与 `rgb:` 解码，内置 SSRF/LFI 图像加载策略（`ImageLoadPolicy`）、双线性缩放与多图嵌入提取。
 - [gbnf/mod.xu](gbnf/mod.xu)（`@gbnf`）：GBNF 语法编译器、Trie 索引 `VocabIndex` + `GbnfMaskCache`（含 `grammar_hash` 键校验）与原生 JSON Schema → GBNF 编译器（支持 `--json-schema` 与 HTTP `response_format`/`text.format`，包含 `$ref`/`$defs`、`allOf`、`anyOf`/`oneOf`、`enum`/`const`、`pattern` 及数值/长度/数组边界）。
 - [quantize/mod.xu](quantize/mod.xu)（`@quantize`）：多源离线 GGUF v3 量化器，支持 SafeTensors（`F32`/`F16`/`BF16`）、HuggingFace 目录或现有 GGUF 文件，输出 `q4_0`、`q8_0`、`q4_k`、`q5_k`、`q6_k`、`q4_k_m` 与 `q5_k_m`。
@@ -33,6 +43,21 @@ make test
 - `make bench-cpp`：与 Clang C++（`-O3` / `-O3 -ffast-math`）进行同构推理基准对比。
 - `make bench-llamacpp MODEL=/path/to/model.gguf`：与 `llama.cpp` 对比分词、贪婪解码一致性、吞吐与内存占用。
 
+## 快速开始
+
+```sh
+# 单轮流式生成（Apple Silicon 默认自动启用 Metal GPU、自动线程数、ctx=4096、f16 KV 与对话模板）
+./build/xullm run model.gguf "用三句话解释 PagedAttention。"
+
+# 交互式多轮对话 REPL（支持 KV 前缀复用与 /help、/reset、/stats 等斜杠命令）
+./build/xullm chat model.gguf -s "回答简洁。"
+
+# 启动兼容 OpenAI/Anthropic/Responses/Ollama 服务与内置 Web Chat UI（http://127.0.0.1:8080/）
+./build/xullm serve model.gguf --host 127.0.0.1 --port 8080 --gpu --kv-dtype f16
+```
+
+`~/.xu/models`（或 `--models-dir`）中的模型可直接按名称调用，无需写 `.gguf` 后缀；`models pull <url|hf://org/repo/file.gguf>` 支持自动推断本地文件名。
+
 ## 常用子命令
 
 ```sh
@@ -40,13 +65,13 @@ make test
 ./build/xullm <command> --help
 ./build/xullm --version
 
-./build/xullm <verify|verify-f32act|bench|bench-f32act|generate|perplexity|inspect|merge-lora|quantize|models|serve|train-lora|train-dpo|train-grpo|train-rlvr|train-distill> <model_dir|model.safetensors|model.gguf> [args...] \
-  [--ctx N] [--stride N] [--kv-dtype f32|f16|bf16|q8_0|fp8_e4m3fn|...] [--threads N] [--rope-type auto|norm|neox] [--max-slots N] [--api-key K] \
-  [--lora PATH] [--lora-scale F] [--draft PATH] [--draft-k N] [--grammar PATH_OR_GBNF] [--json-schema PATH_OR_JSON] [--gbnf-max-branches N] [--models-dir DIR] \
-  [--mmproj PATH] [--image PATH_OR_URL_OR_DATA_URI] [--allow-private-image-urls] [--block-private-image-urls] [--disable-remote-image-urls] \
-  [--type q4_0|q8_0|q4_k|q5_k|q6_k|q4_k_m|q5_k_m] [--q8k-act] [--f32-act] \
-  [--top-p N] [--min-p N] [--repeat-penalty N] [--presence-penalty N] [--frequency-penalty N] [--seed N] [--ignore-eos]
+./build/xullm <run|chat|serve|generate|perplexity|inspect|bench|verify|quantize|models|merge-lora|train-*> <model_name|path> [args...] \
+  [-p TEXT] [-s TEXT] [-n N] [-t F] [-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--greedy] [--raw] \
+  [--ctx N] [--kv-dtype f32|f16|bf16|q8_0|fp8_e4m3fn|...] [--threads N] [--gpu|--cpu|-ngl N] \
+  [--host H] [--port P] [--no-ui] [--max-slots N] [--api-key K] [-q|--quiet] [--json]
 ```
+
+采样参数同时支持自然浮点数（如 `--temp 0.7`、`--top-p 0.9`、`--min-p 0.05`、`--repeat-penalty 1.1`）与旧版千分整数（`700`、`900`、`50`、`1100`）；未知命令或未知选项会直接报错并给出拼写建议。
 
 ## 已知边界
 

@@ -1,0 +1,110 @@
+@train
+
+#common
+#encoding/json
+#errors
+#mcore
+#strconv
+#tensor
+
+fn parse_dpo_inline(spec &string) []string {
+    $parts := []string{}
+    $start := 0
+    for i in 0:(spec.len + 1) {
+        $is_sep := i == spec.len
+        if !is_sep { is_sep = ((*spec)[i] & 255) == 124 }
+        if is_sep {
+            parts.push((*spec)[start:i])
+            start = i + 1
+        }
+    }
+    << parts
+}
+
+fn load_dpo_pairs(m &mcore.Model, spec &string) []DpoPair {
+    $raw := ""
+    $path := (*spec) + ""
+    if path.len > 0 && (path[0] & 255) == 64 { path = path[1:path.len] }
+    if path.len > 0 {
+        raw = common.try_read_file(path + "")
+    }
+    $pairs := []DpoPair{}
+    if raw.len > 0 {
+        lines := common.split_lines_trim(&raw)
+        for li in 0:lines.len {
+            doc := json.parse(&lines[li])
+            if !doc.ok() || !doc.is_dict(doc.root()) {
+                >> errors.new("invalid DPO JSONL line " + str(li + 1))
+            }
+            root := doc.root()
+            if doc.has(root, "prompt_ids") && doc.has(root, "chosen_ids") && doc.has(root, "rejected_ids") {
+                p_ids := json_int_array_or(&doc, root, "prompt_ids")
+                c_ids := json_int_array_or(&doc, root, "chosen_ids")
+                r_ids := json_int_array_or(&doc, root, "rejected_ids")
+                $c_full := concat_id_lists(&p_ids, &c_ids)
+                $r_full := concat_id_lists(&p_ids, &r_ids)
+                $ms := p_ids.len
+                if ms < 1 { ms = 1 }
+                pairs.push(DpoPair{chosen_ids: ~c_full, rejected_ids: ~r_full, c_mask: ms, r_mask: ms})
+            } else if doc.has(root, "prompt") && doc.has(root, "chosen") && doc.has(root, "rejected") {
+                ps := common.doc_str_node_or(&doc, common.doc_get_or(&doc, root, "prompt", -1), "")
+                cs := common.doc_str_node_or(&doc, common.doc_get_or(&doc, root, "chosen", -1), "")
+                rs := common.doc_str_node_or(&doc, common.doc_get_or(&doc, root, "rejected", -1), "")
+                sc := encode_sft_prompt_completion(m, &ps, &cs)
+                sr := encode_sft_prompt_completion(m, &ps, &rs)
+                pairs.push(DpoPair{chosen_ids: ~sc.ids, rejected_ids: ~sr.ids, c_mask: sc.mask_start, r_mask: sr.mask_start})
+            } else {
+                >> errors.new("DPO JSONL line requires prompt/chosen/rejected or *_ids")
+            }
+        }
+    } else {
+        parts := parse_dpo_inline(spec)
+        if parts.len != 3 { >> errors.new("train-dpo inline requires 'prompt|chosen|rejected' or JSONL path") }
+        sc := encode_sft_prompt_completion(m, &parts[0], &parts[1])
+        sr := encode_sft_prompt_completion(m, &parts[0], &parts[2])
+        pairs.push(DpoPair{chosen_ids: ~sc.ids, rejected_ids: ~sr.ids, c_mask: sc.mask_start, r_mask: sr.mask_start})
+    }
+    if pairs.len == 0 { >> errors.new("empty DPO pairs") }
+    << pairs
+}
+
+pub fn run_train_dpo(m &mcore.Model, kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+                     spec &string, out_path &string, beta f64, rank int, alpha f64,
+                     steps int, lr f64, max_grad_norm f64) int {
+    if rank <= 0 || steps <= 0 { >> errors.new("invalid train-dpo rank or steps") }
+    pairs := load_dpo_pairs(m, spec) >>>
+    dim := m.cfg.dim
+    vocab := m.cfg.vocab_size
+    $cached := []CachedDpoPair{}
+    for pi in 0:pairs.len {
+        cc := cache_sample_logits(m, kv, sc, &pairs[pi].chosen_ids, pairs[pi].c_mask) >>>
+        rc := cache_sample_logits(m, kv, sc, &pairs[pi].rejected_ids, pairs[pi].r_mask) >>>
+        ref_c := sample_sum_logp_cached(&cc, vocab)
+        ref_r := sample_sum_logp_cached(&rc, vocab)
+        cached.push(CachedDpoPair{c: ~cc, r: ~rc, ref_chosen_logp: ref_c, ref_rejected_logp: ref_r})
+    }
+
+    $ctx := new_lora_train_ctx(vocab, dim, rank, alpha)
+    $dpo_g := [f32(0), f32(0)]
+    inv_pairs := f32(1.0 / f64(cached.len))
+    for step in 1:(steps + 1) {
+        lora_zero_grads($&ctx)
+        $tot_loss := 0.0
+        $tot_margin := 0.0
+        for pi in 0:cached.len {
+            cp := &cached[pi]
+            pi_c := eval_policy_logp(&cp.c, $&ctx)
+            pi_r := eval_policy_logp(&cp.r, $&ctx)
+            loss := tensor.dpo_loss_grad_f32(f32(pi_c), f32(pi_r), f32(cp.ref_chosen_logp), f32(cp.ref_rejected_logp), f32(beta), $&dpo_g)
+            tot_loss += f64(loss)
+            tot_margin += (pi_c - cp.ref_chosen_logp) - (pi_r - cp.ref_rejected_logp)
+            accumulate_policy_side_grad(&cp.c, $&ctx, f64(dpo_g[0]))
+            accumulate_policy_side_grad(&cp.r, $&ctx, f64(dpo_g[1]))
+        }
+        lora_step_adamw($&ctx, inv_pairs, max_grad_norm, lr, step)
+        println("step:" + str(step) + " dpo_loss:" + strconv.append_float("", tot_loss / f64(cached.len), 102, 6) +
+                " margin:" + strconv.append_float("", tot_margin / f64(cached.len), 102, 6))
+    }
+    empty_ckpt := ""
+    << lora_save_outputs(&ctx, kv, out_path, &empty_ckpt, steps) >>>
+}

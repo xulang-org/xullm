@@ -1,0 +1,60 @@
+@train
+
+#errors
+#mcore
+#strconv
+#tensor
+
+pub fn run_train_lora(m &mcore.Model, kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+                      samples &[]SftSample, out_path &string, rank int, alpha f64,
+                      steps int, lr f64, max_grad_norm f64,
+                      grad_accum int, warmup_steps int, lr_cosine bool,
+                      save_ckpt_path &string, resume_ckpt_path &string) int {
+    if samples.len == 0 { >> errors.new("train-lora needs at least 1 sample") }
+    if rank <= 0 || steps <= 0 { >> errors.new("invalid train-lora rank or steps") }
+    $ga := grad_accum
+    if ga < 1 { ga = 1 }
+    dim := m.cfg.dim
+    vocab := m.cfg.vocab_size
+
+    $cached := []CachedSample{}
+    for si in 0:samples.len {
+        cs := cache_sample_logits(m, kv, sc, &samples[si].ids, samples[si].mask_start) >>>
+        cached.push(~cs)
+    }
+
+    $ctx := new_lora_train_ctx(vocab, dim, rank, alpha)
+    $start_step := 0
+    if resume_ckpt_path.len > 0 {
+        start_step = load_lora_ckpt_safetensors(resume_ckpt_path, $&ctx) >>>
+        println("resumed_step:" + str(start_step))
+    }
+
+    for step in (start_step + 1):(steps + 1) {
+        lora_zero_grads($&ctx)
+        $total_loss := 0.0
+        $masked_cnt := 0
+        for acc in 0:ga {
+            sidx := ((step - 1) * ga + acc) % cached.len
+            cs := &cached[sidx]
+            for t in 0:cs.n_pairs {
+                if (t + 1) < cs.mask_start { -> }
+                h_base := t * dim
+                for i in 0:dim { ctx.h_row[i] = cs.h_cache[h_base + i] }
+                b_base := t * vocab
+                for i in 0:vocab { ctx.lrow[i] = cs.b_cache[b_base + i] }
+                tensor.lora_add_f32($&ctx.lrow, &ctx.h_row, &ctx.a_mat, &ctx.b_mat, vocab, dim, rank, f32(ctx.scale))
+                loss := tensor.cross_entropy_grad_f32($&ctx.dlogits, &ctx.lrow, cs.tokens[t + 1], vocab)
+                total_loss += f64(loss)
+                masked_cnt += 1
+                tensor.lora_backward_f32($&ctx.empty_dx, $&ctx.d_a, $&ctx.d_b, &ctx.dlogits, &ctx.h_row, &ctx.a_mat, &ctx.b_mat, vocab, dim, rank, ctx.scale)
+            }
+        }
+        if masked_cnt <= 0 { >> errors.new("train-lora: no unmasked target tokens") }
+        cur_lr := compute_scheduled_lr(lr, step, steps, warmup_steps, lr_cosine)
+        lora_step_adamw($&ctx, f32(1.0 / f64(masked_cnt)), max_grad_norm, cur_lr, step)
+        avg_loss := total_loss / f64(masked_cnt)
+        println("step:" + str(step) + " loss:" + strconv.append_float("", avg_loss, 102, 6) + " lr:" + strconv.append_float("", cur_lr, 102, 6))
+    }
+    << lora_save_outputs(&ctx, kv, out_path, save_ckpt_path, steps) >>>
+}

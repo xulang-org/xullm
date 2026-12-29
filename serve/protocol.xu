@@ -1,0 +1,700 @@
+@serve
+
+#common
+#encoding/json
+#engine
+#errors
+#gbnf
+#mcore
+#strconv
+#tokenizer
+
+struct ParsedServeReq {
+    prompt_text string
+    embed_texts []string
+    max_tokens int
+    temp_milli int
+    top_k int
+    top_p_milli int
+    min_p_milli int
+    repeat_penalty_milli int
+    presence_penalty_milli int
+    frequency_penalty_milli int
+    seed int
+    ignore_eos bool
+    stream bool
+    include_usage bool
+    want_logprobs bool
+    top_logprobs int
+    json_mode bool
+    has_tools bool
+    is_anthropic bool
+    is_responses bool
+    is_ollama_gen bool
+    is_ollama_chat bool
+    prev_resp_id string
+    resp_prefix string
+    stops []string
+    bias_ids []int
+    bias_vals []f32
+    grammar gbnf.GbnfGrammar
+    images []string
+}
+
+struct ServeStreamState {
+    is_anthropic bool
+    is_responses bool
+    is_ollama_gen bool
+    is_ollama_chat bool
+    ant_started bool
+    ant_block_open bool
+    ant_block_kind int
+    ant_block_idx int
+    think_mode int
+    in_tool bool
+}
+
+fn new_serve_stream_state(is_ant bool, is_resp bool, is_ogen bool, is_ochat bool) ServeStreamState {
+    << ServeStreamState{
+        is_anthropic: is_ant,
+        is_responses: is_resp,
+        is_ollama_gen: is_ogen,
+        is_ollama_chat: is_ochat,
+        ant_started: false,
+        ant_block_open: false,
+        ant_block_kind: 0,
+        ant_block_idx: 0,
+        think_mode: 0,
+        in_tool: false
+    }
+}
+
+fn format_sse_chunk(is_chat bool, req_id &string, created int, model_id &string, text &string, finish_reason string, lp_json &string) string {
+    $fr_json := "null"
+    if finish_reason.len > 0 {
+        fr_json = json.quote(&finish_reason)
+    }
+    $lp_part := ""
+    if lp_json.len > 0 {
+        lp_part = ",\"logprobs\":" + (*lp_json)
+    }
+    if is_chat {
+        if finish_reason.len > 0 && text.len == 0 {
+            << "data: {\"id\":" + json.quote(req_id) + ",\"object\":\"chat.completion.chunk\",\"created\":" + str(created) +
+               ",\"model\":" + json.quote(model_id) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + fr_json + lp_part + "}]}\n\n"
+        }
+        << "data: {\"id\":" + json.quote(req_id) + ",\"object\":\"chat.completion.chunk\",\"created\":" + str(created) +
+           ",\"model\":" + json.quote(model_id) + ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json.quote(text) +
+           "},\"finish_reason\":" + fr_json + lp_part + "}]}\n\n"
+    }
+    << "data: {\"id\":" + json.quote(req_id) + ",\"object\":\"text_completion\",\"created\":" + str(created) +
+       ",\"model\":" + json.quote(model_id) + ",\"choices\":[{\"index\":0,\"text\":" + json.quote(text) +
+       ",\"finish_reason\":" + fr_json + lp_part + "}]}\n\n"
+}
+
+fn format_sse_usage_chunk(is_chat bool, req_id &string, created int, model_id &string, ptoks int, ctoks int) string {
+    $obj := "text_completion"
+    if is_chat { obj = "chat.completion.chunk" }
+    ttoks := ptoks + ctoks
+    << "data: {\"id\":" + json.quote(req_id) + ",\"object\":" + json.quote(&obj) + ",\"created\":" + str(created) +
+       ",\"model\":" + json.quote(model_id) + ",\"choices\":[],\"usage\":{\"prompt_tokens\":" + str(ptoks) +
+       ",\"completion_tokens\":" + str(ctoks) + ",\"total_tokens\":" + str(ttoks) + "}}\n\n"
+}
+
+fn format_sse_reasoning_chunk(req_id &string, created int, model_id &string, text &string) string {
+    << "data: {\"id\":" + json.quote(req_id) + ",\"object\":\"chat.completion.chunk\",\"created\":" + str(created) +
+       ",\"model\":" + json.quote(model_id) + ",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":" + json.quote(text) +
+       "},\"finish_reason\":null}]}\n\n"
+}
+
+fn format_sse_tool_calls_chunk(req_id &string, created int, model_id &string, tc_delta_json &string) string {
+    << "data: {\"id\":" + json.quote(req_id) + ",\"object\":\"chat.completion.chunk\",\"created\":" + str(created) +
+       ",\"model\":" + json.quote(model_id) + ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":" + (*tc_delta_json) +
+       "},\"finish_reason\":null}]}\n\n"
+}
+
+fn format_ant_sse_event(ev &string, data_json &string) string {
+    << "event: " + (*ev) + "\ndata: " + (*data_json) + "\n\n"
+}
+
+fn format_responses_sync_body(rid &string, created int, model_id &string, out_text &string,
+                              has_tools bool, ptoks int, ctoks int) string {
+    sp := tokenizer.split_think_text(out_text)
+    $vis_text := sp.content + ""
+    $tcs := []tokenizer.ParsedToolCall{}
+    if has_tools {
+        tcs = tokenizer.extract_tool_calls(&sp.content)
+        if tcs.len > 0 {
+            vis_text = tokenizer.strip_tool_call_blocks(&sp.content)
+        }
+    }
+    $out_arr := "["
+    $ocnt := 0
+    if vis_text.len > 0 || tcs.len == 0 {
+        out_arr = out_arr + "{\"type\":\"message\",\"id\":\"msg_0\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":" + json.quote(&vis_text) + "}]}"
+        ocnt += 1
+    }
+    for ti in 0:tcs.len {
+        tc := &tcs[ti]
+        if ocnt > 0 { out_arr = out_arr + "," }
+        out_arr = out_arr + "{\"type\":\"function_call\",\"id\":\"fc_" + str(ti) +
+                  "\",\"call_id\":" + json.quote(&tc.id) +
+                  ",\"name\":" + json.quote(&tc.name) +
+                  ",\"arguments\":" + json.quote(&tc.arguments) + "}"
+        ocnt += 1
+    }
+    out_arr = out_arr + "]"
+    ttoks := ptoks + ctoks
+    << "{\"id\":" + json.quote(rid) + ",\"object\":\"response\",\"created_at\":" + str(created) +
+       ",\"status\":\"completed\",\"model\":" + json.quote(model_id) +
+       ",\"output\":" + out_arr +
+       ",\"output_text\":" + json.quote(&vis_text) +
+       ",\"usage\":{\"input_tokens\":" + str(ptoks) +
+       ",\"output_tokens\":" + str(ctoks) + ",\"total_tokens\":" + str(ttoks) + "}}"
+}
+
+fn schema_has_constraints(doc &json.Doc, scn int) bool {
+    if !doc.is_dict(scn) { << false }
+    if doc.has(scn, "properties") || doc.has(scn, "enum") || doc.has(scn, "const") ||
+       doc.has(scn, "items") || doc.has(scn, "anyOf") || doc.has(scn, "oneOf") ||
+       doc.has(scn, "allOf") || doc.has(scn, "$ref") || doc.has(scn, "minimum") ||
+       doc.has(scn, "maximum") || doc.has(scn, "exclusiveMinimum") || doc.has(scn, "exclusiveMaximum") ||
+       doc.has(scn, "minLength") || doc.has(scn, "maxLength") || doc.has(scn, "minItems") ||
+       doc.has(scn, "maxItems") || doc.has(scn, "pattern") {
+        << true
+    }
+    if doc.has(scn, "type") {
+        tn := doc.get(scn, "type") >>> (_) { << false }
+        if doc.is_string(tn) {
+            ts := doc.as_string(tn) >>> (_) { << false }
+            if ts.len > 0 && ts != "object" { << true }
+        }
+    }
+    << false
+}
+
+fn default_parsed_req(def_topp int, def_minp int, def_rep int, def_pres int,
+                      def_freq int, def_seed int, def_ignore_eos bool) ParsedServeReq {
+    << ParsedServeReq{
+        prompt_text: "", embed_texts: []string{}, max_tokens: 16,
+        temp_milli: 0, top_k: 40, top_p_milli: def_topp, min_p_milli: def_minp,
+        repeat_penalty_milli: def_rep, presence_penalty_milli: def_pres,
+        frequency_penalty_milli: def_freq, seed: def_seed,
+        ignore_eos: def_ignore_eos, stream: false, include_usage: false,
+        want_logprobs: false, top_logprobs: 0,
+        json_mode: false, has_tools: false, is_anthropic: false,
+        is_responses: false, is_ollama_gen: false, is_ollama_chat: false,
+        prev_resp_id: "", resp_prefix: "",
+        stops: []string{}, bias_ids: []int{}, bias_vals: []f32{},
+        grammar: gbnf.empty_grammar(), images: []string{}
+    }
+}
+
+fn parse_tools_sys(doc &json.Doc, root int, has_tools $&bool) string {
+    if !doc.has(root, "tools") { << "" }
+    tnode := doc.get(root, "tools") >>> (_) { << "" }
+    if doc.is_list(tnode) && doc.count(tnode) > 0 {
+        *has_tools = true
+        << tokenizer.format_tools_prompt(doc, tnode)
+    }
+    << ""
+}
+
+fn parse_embeddings_req(doc &json.Doc, root int, out $&[]string) int {
+    if !doc.has(root, "input") { >> errors.new("missing input") }
+    inode := doc.get(root, "input") >>>
+    if doc.is_string(inode) {
+        s := doc.as_string(inode) >>>
+        out.push(s)
+        << 0
+    }
+    if doc.is_list(inode) {
+        cnt := doc.count(inode)
+        if cnt == 0 { >> errors.new("input array must be non-empty") }
+        for ei in 0:cnt {
+            enode := doc.at(inode, ei) >>>
+            if !doc.is_string(enode) { >> errors.new("input elements must be strings") }
+            es := doc.as_string(enode) >>>
+            out.push(es)
+        }
+        << 0
+    }
+    >> errors.new("input must be string or string array")
+}
+
+fn parse_string_field_req(doc &json.Doc, root int, key string) string {
+    if !doc.has(root, key + "") { >> errors.new("missing " + key) }
+    pnode := doc.get(root, key + "") >>>
+    if !doc.is_string(pnode) { >> errors.new(key + " must be string") }
+    << doc.as_string(pnode) >>>
+}
+
+fn require_messages_node(doc &json.Doc, root int) int {
+    if !doc.has(root, "messages") { >> errors.new("missing messages") }
+    msgs := doc.get(root, "messages") >>>
+    if !doc.is_list(msgs) || doc.count(msgs) == 0 {
+        >> errors.new("messages must be non-empty array")
+    }
+    << msgs
+}
+
+fn parse_anthropic_req(doc &json.Doc, root int, tmpl_kind int, req $&ParsedServeReq) int {
+    req.is_anthropic = true
+    msgs := require_messages_node(doc, root) >>>
+    tools_sys := parse_tools_sys(doc, root, $&req.has_tools)
+    req.prompt_text = tokenizer.format_anthropic_messages(doc, root, msgs, tmpl_kind, &tools_sys) >>>
+    << 0
+}
+
+fn parse_responses_req(doc &json.Doc, root int, tmpl_kind int,
+                       resp_hist_ids &[]string, resp_hist_ctx &[]string, req $&ParsedServeReq) int {
+    req.is_responses = true
+    $prev_ctx := ""
+    if doc.has(root, "previous_response_id") {
+        prn := doc.get(root, "previous_response_id") >>>
+        if doc.is_string(prn) {
+            req.prev_resp_id = doc.as_string(prn) >>>
+            if req.prev_resp_id.len > 0 {
+                $found := false
+                for ri in 0:resp_hist_ids.len {
+                    if resp_hist_ids[ri] == req.prev_resp_id {
+                        prev_ctx = resp_hist_ctx[ri] + ""
+                        found = true
+                    }
+                }
+                if !found {
+                    >> errors.new("unknown previous_response_id: " + req.prev_resp_id)
+                }
+            }
+        }
+    }
+    tools_sys := parse_tools_sys(doc, root, $&req.has_tools)
+    req.prompt_text = tokenizer.format_responses_messages(doc, root, tmpl_kind, &tools_sys, &prev_ctx, $&req.resp_prefix) >>>
+    << 0
+}
+
+fn parse_ollama_req(doc &json.Doc, root int, is_chat bool, tmpl_kind int, req $&ParsedServeReq) int {
+    req.stream = true
+    if !is_chat {
+        req.is_ollama_gen = true
+        req.prompt_text = parse_string_field_req(doc, root, "prompt") >>>
+        << 0
+    }
+    req.is_ollama_chat = true
+    msgs := require_messages_node(doc, root) >>>
+    empty_tools := ""
+    req.prompt_text = tokenizer.format_chat_messages(doc, msgs, tmpl_kind, &empty_tools, $&req.images) >>>
+    << 0
+}
+
+fn parse_openai_chat_req(doc &json.Doc, root int, tmpl_kind int, req $&ParsedServeReq) int {
+    msgs := require_messages_node(doc, root) >>>
+    tools_sys := parse_tools_sys(doc, root, $&req.has_tools)
+    req.prompt_text = tokenizer.format_chat_messages(doc, msgs, tmpl_kind, &tools_sys, $&req.images) >>>
+    << 0
+}
+
+fn parse_format_schema(doc &json.Doc, fmt_node int, schema_holder_key string,
+                       req $&ParsedServeReq) int {
+    if !doc.is_dict(fmt_node) || !doc.has(fmt_node, "type") { << 0 }
+    tn := doc.get(fmt_node, "type") >>>
+    if !doc.is_string(tn) { << 0 }
+    tstr := doc.as_string(tn) >>>
+    if tstr == "json_object" || tstr == "json_schema" { req.json_mode = true }
+    if tstr == "json_schema" && !req.grammar.active {
+        $holder := fmt_node
+        if schema_holder_key.len > 0 {
+            if !doc.has(fmt_node, schema_holder_key) { << 0 }
+            holder = doc.get(fmt_node, schema_holder_key) >>>
+            if !doc.is_dict(holder) { << 0 }
+        }
+        if doc.has(holder, "schema") {
+            scn := doc.get(holder, "schema") >>>
+            if doc.is_dict(scn) && schema_has_constraints(doc, scn) {
+                sstr := common.doc_encode_or(doc, scn, "")
+                if sstr.len > 0 {
+                    req.grammar = gbnf.compile_json_schema(&sstr) >>>
+                }
+            }
+        }
+    }
+    << 0
+}
+
+fn parse_sampling_common(doc &json.Doc, root int, req $&ParsedServeReq) int {
+    if doc.has(root, "grammar") {
+        gn := doc.get(root, "grammar") >>>
+        if doc.is_string(gn) {
+            gs := doc.as_string(gn) >>>
+            if gs.len > 0 {
+                req.grammar = gbnf.compile(&gs) >>>
+            }
+        }
+    }
+    if doc.has(root, "options") {
+        on := doc.get(root, "options") >>>
+        if doc.is_dict(on) {
+            if doc.has(on, "num_predict") {
+                npn := doc.get(on, "num_predict") >>>
+                if doc.is_number(npn) { req.max_tokens = doc.as_int(npn) >>> }
+            }
+            if doc.has(on, "temperature") {
+                tn := doc.get(on, "temperature") >>>
+                if doc.is_number(tn) { req.temp_milli = int((doc.as_f64(tn) >>>) * 1000.0 + 0.5) }
+            }
+            if doc.has(on, "top_k") {
+                kn := doc.get(on, "top_k") >>>
+                if doc.is_number(kn) { req.top_k = doc.as_int(kn) >>> }
+            }
+            if doc.has(on, "top_p") {
+                pn := doc.get(on, "top_p") >>>
+                if doc.is_number(pn) { req.top_p_milli = int((doc.as_f64(pn) >>>) * 1000.0 + 0.5) }
+            }
+            if doc.has(on, "seed") {
+                sn := doc.get(on, "seed") >>>
+                if doc.is_number(sn) { req.seed = doc.as_int(sn) >>> }
+            }
+        }
+    }
+    if doc.has(root, "max_tokens") {
+        n := doc.get(root, "max_tokens") >>>
+        if doc.is_number(n) { req.max_tokens = doc.as_int(n) >>> }
+    }
+    if doc.has(root, "max_completion_tokens") {
+        n := doc.get(root, "max_completion_tokens") >>>
+        if doc.is_number(n) { req.max_tokens = doc.as_int(n) >>> }
+    }
+    if doc.has(root, "max_output_tokens") {
+        n := doc.get(root, "max_output_tokens") >>>
+        if doc.is_number(n) { req.max_tokens = doc.as_int(n) >>> }
+    }
+    if req.max_tokens < 0 { req.max_tokens = 0 }
+    if doc.has(root, "temperature") {
+        n := doc.get(root, "temperature") >>>
+        if doc.is_number(n) { req.temp_milli = int((doc.as_f64(n) >>>) * 1000.0 + 0.5) }
+    }
+    if doc.has(root, "top_k") {
+        n := doc.get(root, "top_k") >>>
+        if doc.is_number(n) { req.top_k = doc.as_int(n) >>> }
+    }
+    if doc.has(root, "top_p") {
+        n := doc.get(root, "top_p") >>>
+        if doc.is_number(n) { req.top_p_milli = int((doc.as_f64(n) >>>) * 1000.0 + 0.5) }
+    }
+    if doc.has(root, "min_p") {
+        n := doc.get(root, "min_p") >>>
+        if doc.is_number(n) { req.min_p_milli = int((doc.as_f64(n) >>>) * 1000.0 + 0.5) }
+    }
+    if doc.has(root, "repeat_penalty") {
+        n := doc.get(root, "repeat_penalty") >>>
+        if doc.is_number(n) { req.repeat_penalty_milli = int((doc.as_f64(n) >>>) * 1000.0 + 0.5) }
+    }
+    if doc.has(root, "presence_penalty") {
+        n := doc.get(root, "presence_penalty") >>>
+        if doc.is_number(n) { req.presence_penalty_milli = int((doc.as_f64(n) >>>) * 1000.0) }
+    }
+    if doc.has(root, "frequency_penalty") {
+        n := doc.get(root, "frequency_penalty") >>>
+        if doc.is_number(n) { req.frequency_penalty_milli = int((doc.as_f64(n) >>>) * 1000.0) }
+    }
+    if doc.has(root, "seed") {
+        n := doc.get(root, "seed") >>>
+        if doc.is_number(n) { req.seed = doc.as_int(n) >>> }
+    }
+    if doc.has(root, "ignore_eos") {
+        n := doc.get(root, "ignore_eos") >>>
+        if doc.is_bool(n) { req.ignore_eos = doc.as_bool(n) >>> }
+    }
+    if doc.has(root, "stream") {
+        n := doc.get(root, "stream") >>>
+        if doc.is_bool(n) { req.stream = doc.as_bool(n) >>> }
+    }
+    if doc.has(root, "stream_options") {
+        so := doc.get(root, "stream_options") >>>
+        if doc.is_dict(so) && doc.has(so, "include_usage") {
+            iu := doc.get(so, "include_usage") >>>
+            if doc.is_bool(iu) { req.include_usage = doc.as_bool(iu) >>> }
+        }
+    }
+    if doc.has(root, "logprobs") {
+        ln := doc.get(root, "logprobs") >>>
+        if doc.is_bool(ln) {
+            req.want_logprobs = doc.as_bool(ln) >>>
+        } else if doc.is_number(ln) {
+            req.want_logprobs = true
+            req.top_logprobs = doc.as_int(ln) >>>
+        }
+    }
+    if doc.has(root, "top_logprobs") {
+        tn := doc.get(root, "top_logprobs") >>>
+        if doc.is_number(tn) { req.top_logprobs = doc.as_int(tn) >>> }
+    }
+    if req.top_logprobs < 0 { req.top_logprobs = 0 }
+    if req.top_logprobs > 20 { req.top_logprobs = 20 }
+    if doc.has(root, "response_format") {
+        rfn := doc.get(root, "response_format") >>>
+        _ := parse_format_schema(doc, rfn, "json_schema", req) >>>
+    } else if doc.has(root, "text") {
+        txn := doc.get(root, "text") >>>
+        if doc.is_dict(txn) && doc.has(txn, "format") {
+            fmtn := doc.get(txn, "format") >>>
+            _ := parse_format_schema(doc, fmtn, "", req) >>>
+        }
+    }
+    if doc.has(root, "logit_bias") {
+        lbn := doc.get(root, "logit_bias") >>>
+        if doc.is_dict(lbn) {
+            lb_keys := doc.dict_keys(lbn)
+            for ki in 0:lb_keys.len {
+                ks := lb_keys[ki]
+                tid := common.try_parse_int_or(&ks, -1)
+                if tid >= 0 {
+                    vn := doc.get(lbn, ks) >>>
+                    if doc.is_number(vn) {
+                        vf := doc.as_f64(vn) >>>
+                        req.bias_ids.push(tid)
+                        req.bias_vals.push(f32(vf))
+                    }
+                }
+            }
+        }
+    }
+    if doc.has(root, "stop") {
+        sn := doc.get(root, "stop") >>>
+        if doc.is_string(sn) {
+            sv := doc.as_string(sn) >>>
+            if sv.len > 0 { req.stops.push(sv) }
+        } else if doc.is_list(sn) {
+            for si in 0:doc.count(sn) {
+                item := doc.at(sn, si) >>>
+                if doc.is_string(item) {
+                    sv := doc.as_string(item) >>>
+                    if sv.len > 0 { req.stops.push(sv) }
+                }
+            }
+        }
+    } else if doc.has(root, "stop_sequences") {
+        sn := doc.get(root, "stop_sequences") >>>
+        if doc.is_list(sn) {
+            for si in 0:doc.count(sn) {
+                item := doc.at(sn, si) >>>
+                if doc.is_string(item) {
+                    sv := doc.as_string(item) >>>
+                    if sv.len > 0 { req.stops.push(sv) }
+                }
+            }
+        }
+    }
+    << 0
+}
+
+fn parse_serve_request(path &string, body &string, def_topp int, def_minp int, def_rep int,
+                       def_pres int, def_freq int, def_seed int, def_ignore_eos bool,
+                       tmpl_kind int, resp_hist_ids &[]string, resp_hist_ctx &[]string) ParsedServeReq {
+    doc := json.parse(body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("invalid json object")
+    }
+    root := doc.root()
+    $req := default_parsed_req(def_topp, def_minp, def_rep, def_pres, def_freq, def_seed, def_ignore_eos)
+    if *path == "/v1/completions" {
+        req.prompt_text = parse_string_field_req(&doc, root, "prompt") >>>
+    } else if *path == "/v1/embeddings" {
+        _ := parse_embeddings_req(&doc, root, $&req.embed_texts) >>>
+    } else if *path == "/v1/messages" {
+        _ := parse_anthropic_req(&doc, root, tmpl_kind, $&req) >>>
+    } else if *path == "/v1/responses" {
+        _ := parse_responses_req(&doc, root, tmpl_kind, resp_hist_ids, resp_hist_ctx, $&req) >>>
+    } else if *path == "/api/generate" {
+        _ := parse_ollama_req(&doc, root, false, tmpl_kind, $&req) >>>
+    } else if *path == "/api/chat" {
+        _ := parse_ollama_req(&doc, root, true, tmpl_kind, $&req) >>>
+    } else {
+        _ := parse_openai_chat_req(&doc, root, tmpl_kind, $&req) >>>
+    }
+    _ := parse_sampling_common(&doc, root, $&req) >>>
+    << req
+}
+
+fn format_embedding_json(emb &[]f32) string {
+    $s := "["
+    for i in 0:emb.len {
+        if i > 0 { s = s + "," }
+        num := strconv.format_float(f64(emb[i]), 102, 6) >>> (_) {
+            << "0.0"
+        }
+        s = s + num
+    }
+    << s + "]"
+}
+
+fn serve_embed_response(model &mcore.Model, model_id &string, kv $&mcore.PagedKvCache,
+                        sc $&mcore.InferScratch, slot int, prompt_ids_list &[][]int) ServeResponse {
+    $data_json := "["
+    $ptoks := 0
+    for ei in 0:prompt_ids_list.len {
+        pids := &prompt_ids_list[ei]
+        mcore.kv_free_slot(kv, slot)
+        emb := engine.compute_embedding_slot(model, kv, sc, slot, pids) >>> (err) {
+            mcore.kv_free_slot(kv, slot)
+            << ServeResponse{status: 500, body: json_error_body(err.msg()), is_stream: false, content_type: ""}
+        }
+        if ei > 0 { data_json = data_json + "," }
+        data_json = data_json + "{\"object\":\"embedding\",\"index\":" + str(ei) + ",\"embedding\":" +
+                    format_embedding_json(&emb) + "}"
+        ptoks += pids.len
+    }
+    mcore.kv_free_slot(kv, slot)
+    data_json = data_json + "]"
+    resp_body := "{\"object\":\"list\",\"data\":" + data_json +
+                 ",\"model\":" + json.quote(model_id) +
+                 ",\"usage\":{\"prompt_tokens\":" + str(ptoks) + ",\"total_tokens\":" + str(ptoks) + "}}"
+    << ServeResponse{status: 200, body: resp_body, is_stream: false, content_type: ""}
+}
+
+fn ant_ensure_start(sstate $&ServeStreamState, req_id &string, model_id &string, ptoks int,
+                    stream_ch chan string, cancel_ch chan int) bool {
+    if sstate.ant_started { << true }
+    sstate.ant_started = true
+    ev := "message_start"
+    payload := "{\"type\":\"message_start\",\"message\":{\"id\":" + json.quote(req_id) +
+               ",\"type\":\"message\",\"role\":\"assistant\",\"model\":" + json.quote(model_id) +
+               ",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":" +
+               str(ptoks) + ",\"output_tokens\":0}}}"
+    << send_stream_msg(stream_ch, cancel_ch, format_ant_sse_event(&ev, &payload))
+}
+
+fn ant_close_open_block(sstate $&ServeStreamState, stream_ch chan string, cancel_ch chan int) bool {
+    if !sstate.ant_block_open { << true }
+    ev := "content_block_stop"
+    payload := "{\"type\":\"content_block_stop\",\"index\":" + str(sstate.ant_block_idx) + "}"
+    sstate.ant_block_open = false
+    sstate.ant_block_kind = 0
+    sstate.ant_block_idx += 1
+    << send_stream_msg(stream_ch, cancel_ch, format_ant_sse_event(&ev, &payload))
+}
+
+fn ant_emit_delta(sstate $&ServeStreamState, kind int, delta &string, req_id &string, model_id &string,
+                  ptoks int, stream_ch chan string, cancel_ch chan int) bool {
+    if !ant_ensure_start(sstate, req_id, model_id, ptoks, stream_ch, cancel_ch) { << false }
+    if sstate.ant_block_open && sstate.ant_block_kind != kind {
+        if !ant_close_open_block(sstate, stream_ch, cancel_ch) { << false }
+    }
+    if !sstate.ant_block_open {
+        ev_s := "content_block_start"
+        $blk := "{\"type\":\"text\",\"text\":\"\"}"
+        if kind == 1 { blk = "{\"type\":\"thinking\",\"thinking\":\"\"}" }
+        p_s := "{\"type\":\"content_block_start\",\"index\":" + str(sstate.ant_block_idx) + ",\"content_block\":" + blk + "}"
+        if !send_stream_msg(stream_ch, cancel_ch, format_ant_sse_event(&ev_s, &p_s)) { << false }
+        sstate.ant_block_open = true
+        sstate.ant_block_kind = kind
+    }
+    ev_d := "content_block_delta"
+    $d_json := "{\"type\":\"text_delta\",\"text\":" + json.quote(delta) + "}"
+    if kind == 1 { d_json = "{\"type\":\"thinking_delta\",\"thinking\":" + json.quote(delta) + "}" }
+    p_d := "{\"type\":\"content_block_delta\",\"index\":" + str(sstate.ant_block_idx) + ",\"delta\":" + d_json + "}"
+    << send_stream_msg(stream_ch, cancel_ch, format_ant_sse_event(&ev_d, &p_d))
+}
+
+fn emit_chat_or_ant_chunk(sstate $&ServeStreamState, delta &string, req_id &string, created int,
+                          model_id &string, ptoks int, lp_json &string,
+                          stream_ch chan string, cancel_ch chan int) bool {
+    if sstate.is_ollama_gen {
+        msg := "{\"model\":" + json.quote(model_id) + ",\"response\":" + json.quote(delta) + ",\"done\":false}\n"
+        << send_stream_msg(stream_ch, cancel_ch, msg)
+    }
+    if sstate.is_ollama_chat {
+        msg := "{\"model\":" + json.quote(model_id) + ",\"message\":{\"role\":\"assistant\",\"content\":" + json.quote(delta) + "},\"done\":false}\n"
+        << send_stream_msg(stream_ch, cancel_ch, msg)
+    }
+    if sstate.is_anthropic {
+        $kind := 2
+        if sstate.think_mode == 1 { kind = 1 }
+        << ant_emit_delta(sstate, kind, delta, req_id, model_id, ptoks, stream_ch, cancel_ch)
+    }
+    if sstate.is_responses {
+        if sstate.think_mode == 1 { << true }
+        ev_d := "response.output_text.delta"
+        p_d := "{\"type\":\"response.output_text.delta\",\"delta\":" + json.quote(delta) + "}"
+        << send_stream_msg(stream_ch, cancel_ch, format_ant_sse_event(&ev_d, &p_d))
+    }
+    if sstate.think_mode == 1 {
+        << send_stream_msg(stream_ch, cancel_ch, format_sse_reasoning_chunk(req_id, created, model_id, delta))
+    }
+    << send_stream_msg(stream_ch, cancel_ch, format_sse_chunk(true, req_id, created, model_id, delta, "", lp_json))
+}
+
+fn stream_emit_visible_range(is_chat bool, has_tools bool, req_id &string, created int, model_id &string,
+                             ptoks int, out_text &string, emitted_len $&int, max_end int, allow_hold bool,
+                             lp_json &string, sstate $&ServeStreamState,
+                             stream_ch chan string, cancel_ch chan int) bool {
+    if max_end <= *emitted_len { << true }
+    if sstate.is_ollama_gen || sstate.is_ollama_chat {
+        delta := (*out_text)[*emitted_len:max_end]
+        *emitted_len = max_end
+        << emit_chat_or_ant_chunk(sstate, &delta, req_id, created, model_id, ptoks, lp_json, stream_ch, cancel_ch)
+    }
+    if !is_chat && !sstate.is_anthropic && !sstate.is_responses {
+        delta := (*out_text)[*emitted_len:max_end]
+        *emitted_len = max_end
+        << send_stream_msg(stream_ch, cancel_ch, format_sse_chunk(false, req_id, created, model_id, &delta, "", lp_json))
+    }
+    $vis_end := max_end
+    if allow_hold && !sstate.in_tool {
+        hold := tokenizer.tag_holdback_len(out_text, *emitted_len, max_end, sstate.think_mode == 0, sstate.think_mode == 1, has_tools)
+        vis_end = max_end - hold
+    }
+    while *emitted_len < vis_end {
+        if sstate.in_tool {
+            *emitted_len = vis_end
+            <-
+        }
+        if has_tools {
+            tc_tag := "<tool_call>"
+            tc_idx := common.find_substr_from(out_text, &tc_tag, *emitted_len)
+            if tc_idx >= 0 && tc_idx < vis_end {
+                if tc_idx > *emitted_len {
+                    chunk := (*out_text)[*emitted_len:tc_idx]
+                    if !emit_chat_or_ant_chunk(sstate, &chunk, req_id, created, model_id, ptoks, lp_json, stream_ch, cancel_ch) { << false }
+                }
+                sstate.in_tool = true
+                *emitted_len = vis_end
+                <-
+            }
+        }
+        if sstate.think_mode == 0 {
+            open_th := "<think>"
+            oi := common.find_substr_from(out_text, &open_th, *emitted_len)
+            if oi >= 0 && oi < vis_end {
+                if oi > *emitted_len {
+                    chunk := (*out_text)[*emitted_len:oi]
+                    if !emit_chat_or_ant_chunk(sstate, &chunk, req_id, created, model_id, ptoks, lp_json, stream_ch, cancel_ch) { << false }
+                }
+                sstate.think_mode = 1
+                *emitted_len = oi + open_th.len
+                ->
+            }
+        } else if sstate.think_mode == 1 {
+            close_th := "</think>"
+            ci := common.find_substr_from(out_text, &close_th, *emitted_len)
+            if ci >= 0 && ci < vis_end {
+                if ci > *emitted_len {
+                    chunk := (*out_text)[*emitted_len:ci]
+                    if !emit_chat_or_ant_chunk(sstate, &chunk, req_id, created, model_id, ptoks, lp_json, stream_ch, cancel_ch) { << false }
+                }
+                sstate.think_mode = 2
+                *emitted_len = ci + close_th.len
+                if *emitted_len < vis_end && (*out_text)[*emitted_len] == 10 {
+                    *emitted_len += 1
+                }
+                ->
+            }
+        }
+        chunk := (*out_text)[*emitted_len:vis_end]
+        *emitted_len = vis_end
+        if chunk.len > 0 {
+            if !emit_chat_or_ant_chunk(sstate, &chunk, req_id, created, model_id, ptoks, lp_json, stream_ch, cancel_ch) { << false }
+        }
+    }
+    << true
+}

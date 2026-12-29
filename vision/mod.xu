@@ -1,5 +1,6 @@
 @vision
 
+#common
 #os
 #math
 #strconv
@@ -66,81 +67,6 @@ pub struct VisionEncoder {
     pub has_mlp2 bool
 }
 
-fn alloc_zeros(n int) []f32 {
-    $v := []f32{}
-    if n > 0 { v.resize_zero(n) }
-    << v
-}
-
-fn from_bits(b int) f32 { << f32(math.float32_from_bits(b)) }
-
-fn read_u16_le(buf &string, off int) int {
-    << buf[off] | (buf[off + 1] << 8)
-}
-
-fn read_u32_le(buf &string, off int) int {
-    << buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)
-}
-
-fn read_u64_le(buf &string, off int) int {
-    $v := 0
-    for i in 0:8 {
-        v = v | (buf[off + i] << (i * 8))
-    }
-    << v
-}
-
-fn starts_with(s &string, prefix string) bool {
-    if s.len < prefix.len { << false }
-    for i in 0:prefix.len {
-        if (*s)[i] != prefix[i] { << false }
-    }
-    << true
-}
-
-fn trim_ws(s &string) string {
-    $l := 0
-    $r := s.len
-    while l < r {
-        c := (*s)[l] & 255
-        if c == 32 || c == 9 || c == 10 || c == 13 { l += 1 } else { <- }
-    }
-    while r > l {
-        c := (*s)[r - 1] & 255
-        if c == 32 || c == 9 || c == 10 || c == 13 { r -= 1 } else { <- }
-    }
-    << (*s)[l:r]
-}
-
-fn parse_f64_str(s &string) f64 {
-    t := trim_ws(s)
-    doc := json.parse(&t)
-    if doc.ok() && doc.is_number(doc.root()) {
-        << doc.as_f64(doc.root()) >>>
-    }
-    >> errors.new("vision: invalid float: " + (*s))
-}
-
-fn try_parse_f64_or(s &string, def f64) f64 {
-    << parse_f64_str(s) >>> (_) { << def }
-}
-
-fn doc_get_or(doc &json.Doc, obj int, key string, def int) int {
-    << doc.get(obj, key) >>> (_) { << def }
-}
-
-fn doc_str_or(doc &json.Doc, obj int, key string, def string) string {
-    if obj < 0 || !doc.is_dict(obj) || !doc.has(obj, key) { << def }
-    n := doc.get(obj, key) >>> (_) { << def }
-    if doc.is_string(n) { << doc.as_string(n) >>> (_) { << def } }
-    << def
-}
-
-fn meta_int(doc &json.Doc, meta int, key string) int {
-    s := doc.as_string(doc.get(meta, key))
-    << strconv.atoi(&s) >>>
-}
-
 fn parse_f32_csv(raw &string, count int, default_val f32) []f32 {
     $out := []f32{}
     for _ in 0:count { out.push(default_val) }
@@ -151,9 +77,9 @@ fn parse_f32_csv(raw &string, count int, default_val f32) []f32 {
         $sep := i == raw.len
         if !sep { sep = ((*raw)[i] & 255) == 44 }
         if sep {
-            part := trim_ws(&(*raw)[st:i])
+            part := common.trim_ws(&(*raw)[st:i])
             if part.len > 0 && idx < count {
-                fv := parse_f64_str(&part) >>>
+                fv := common.parse_f64_str(&part) >>>
                 out[idx] = f32(fv)
                 idx += 1
             }
@@ -202,14 +128,14 @@ fn load_f32_safetensor_flat(data &string, base int, doc &json.Doc, root int, nam
     out.reserve(expected_len)
     pos_b := base + start
     for i in 0:expected_len {
-        out.push(from_bits(read_u32_le(data, pos_b + i * 4)))
+        out.push(common.from_bits(common.read_u32_le(data, pos_b + i * 4)))
     }
     << out
 }
 
 fn load_f32_safetensor_opt(data &string, base int, doc &json.Doc, root int, name string, expected_len int) []f32 {
     if !doc.has(root, name + "") {
-        << alloc_zeros(expected_len)
+        << common.alloc_zeros(expected_len)
     }
     << load_f32_safetensor_flat(data, base, doc, root, name + "", expected_len) >>>
 }
@@ -224,7 +150,7 @@ struct GgufVisTensor {
 
 fn vis_gguf_read_str(raw &string, pos $&int) string {
     if *pos + 8 > raw.len { >> errors.new("mmproj.gguf: truncated string length") }
-    slen := read_u64_le(raw, *pos)
+    slen := common.read_u64_le(raw, *pos)
     *pos += 8
     if slen < 0 || slen > raw.len - *pos { >> errors.new("mmproj.gguf: truncated string payload") }
     s := (*raw)[(*pos):((*pos) + slen)]
@@ -252,29 +178,29 @@ fn vis_gguf_read_int(raw &string, pos $&int, vtype int) int {
         << v
     }
     if vtype == 2 {
-        v := read_u16_le(raw, *pos)
+        v := common.read_u16_le(raw, *pos)
         *pos += 2
         << v
     }
     if vtype == 3 {
-        u := read_u16_le(raw, *pos)
+        u := common.read_u16_le(raw, *pos)
         *pos += 2
         if u >= 32768 { << u - 65536 }
         << u
     }
     if vtype == 4 {
-        v := read_u32_le(raw, *pos)
+        v := common.read_u32_le(raw, *pos)
         *pos += 4
         << v
     }
     if vtype == 5 {
-        u := read_u32_le(raw, *pos)
+        u := common.read_u32_le(raw, *pos)
         *pos += 4
         if u > 0x7fffffff { << u - 0x100000000 }
         << u
     }
     if vtype == 10 || vtype == 11 {
-        v := read_u64_le(raw, *pos)
+        v := common.read_u64_le(raw, *pos)
         *pos += 8
         << v
     }
@@ -288,12 +214,12 @@ fn vis_gguf_read_int(raw &string, pos $&int, vtype int) int {
 
 fn vis_gguf_read_f32(raw &string, pos $&int, vtype int) f32 {
     if vtype == 6 {
-        v := from_bits(read_u32_le(raw, *pos))
+        v := common.from_bits(common.read_u32_le(raw, *pos))
         *pos += 4
         << v
     }
     if vtype == 12 {
-        bits := read_u64_le(raw, *pos)
+        bits := common.read_u64_le(raw, *pos)
         *pos += 8
         << f32(math.float64_from_bits(bits))
     }
@@ -308,9 +234,9 @@ fn vis_gguf_skip_val(raw &string, pos $&int, vtype int) int {
     }
     if vtype == 9 {
         if *pos + 12 > raw.len { >> errors.new("mmproj.gguf: truncated array header") }
-        etype := read_u32_le(raw, *pos)
+        etype := common.read_u32_le(raw, *pos)
         *pos += 4
-        cnt := read_u64_le(raw, *pos)
+        cnt := common.read_u64_le(raw, *pos)
         *pos += 8
         if cnt < 0 { >> errors.new("mmproj.gguf: negative array length") }
         sb := vis_gguf_scalar_bytes(etype)
@@ -348,7 +274,7 @@ fn vis_gguf_decode_tensor(raw &string, data_base int, info &GgufVisTensor) []f32
             >> errors.new("mmproj.gguf: truncated F32 tensor " + info.name)
         }
         for i in 0:n {
-            out.push(from_bits(read_u32_le(raw, start + i * 4)))
+            out.push(common.from_bits(common.read_u32_le(raw, start + i * 4)))
         }
         << out
     }
@@ -357,7 +283,7 @@ fn vis_gguf_decode_tensor(raw &string, data_base int, info &GgufVisTensor) []f32
             >> errors.new("mmproj.gguf: truncated F16 tensor " + info.name)
         }
         for i in 0:n {
-            bits := u16(read_u16_le(raw, start + i * 2))
+            bits := u16(common.read_u16_le(raw, start + i * 2))
             out.push((tensor.F16{bits: bits}).to_f32())
         }
         << out
@@ -367,7 +293,7 @@ fn vis_gguf_decode_tensor(raw &string, data_base int, info &GgufVisTensor) []f32
             >> errors.new("mmproj.gguf: truncated BF16 tensor " + info.name)
         }
         for i in 0:n {
-            bits := u16(read_u16_le(raw, start + i * 2))
+            bits := u16(common.read_u16_le(raw, start + i * 2))
             out.push((tensor.BF16{bits: bits}).to_f32())
         }
         << out
@@ -409,10 +335,10 @@ fn vis_slice_f32(src &[]f32, off int, n int) []f32 {
 
 fn load_mmproj_gguf(raw &string, expected_proj_dim int) VisionEncoder {
     if raw.len < 24 { >> errors.new("mmproj.gguf: truncated header") }
-    ver := read_u32_le(raw, 4)
+    ver := common.read_u32_le(raw, 4)
     if ver < 2 || ver > 3 { >> errors.new("mmproj.gguf: unsupported version " + str(ver)) }
-    n_tensors := read_u64_le(raw, 8)
-    n_kv := read_u64_le(raw, 16)
+    n_tensors := common.read_u64_le(raw, 8)
+    n_kv := common.read_u64_le(raw, 16)
     if n_tensors <= 0 || n_kv < 0 { >> errors.new("mmproj.gguf: invalid tensor/kv counts") }
     $pos := 24
     $align := 32
@@ -431,7 +357,7 @@ fn load_mmproj_gguf(raw &string, expected_proj_dim int) VisionEncoder {
     for _ in 0:n_kv {
         k := vis_gguf_read_str(raw, $&pos) >>>
         if pos + 4 > raw.len { >> errors.new("mmproj.gguf: truncated kv value type") }
-        vt := read_u32_le(raw, pos)
+        vt := common.read_u32_le(raw, pos)
         pos += 4
         if k == "general.alignment" {
             a := vis_gguf_read_int(raw, $&pos, vt) >>>
@@ -453,9 +379,9 @@ fn load_mmproj_gguf(raw &string, expected_proj_dim int) VisionEncoder {
         } else if k == "clip.vision.attention.layer_norm_epsilon" || k == "vision.ln_eps" {
             ln_eps = vis_gguf_read_f32(raw, $&pos, vt) >>>
         } else if (k == "clip.vision.image_mean" || k == "clip.vision.image_std") && vt == 9 {
-            etype := read_u32_le(raw, pos)
+            etype := common.read_u32_le(raw, pos)
             pos += 4
-            cnt := read_u64_le(raw, pos)
+            cnt := common.read_u64_le(raw, pos)
             pos += 8
             $vals := []f32{}
             for _ in 0:cnt {
@@ -474,21 +400,21 @@ fn load_mmproj_gguf(raw &string, expected_proj_dim int) VisionEncoder {
     for _ in 0:n_tensors {
         tname := vis_gguf_read_str(raw, $&pos) >>>
         if pos + 4 > raw.len { >> errors.new("mmproj.gguf: truncated tensor ndims") }
-        nd := read_u32_le(raw, pos)
+        nd := common.read_u32_le(raw, pos)
         pos += 4
         if nd <= 0 || nd > 4 { >> errors.new("mmproj.gguf: invalid tensor ndims for " + tname) }
         $dims := []int{}
         $nelems := 1
         for _ in 0:nd {
             if pos + 8 > raw.len { >> errors.new("mmproj.gguf: truncated tensor dim") }
-            d := read_u64_le(raw, pos)
+            d := common.read_u64_le(raw, pos)
             pos += 8
             dims.push(d)
             nelems = nelems * d
         }
         if pos + 12 > raw.len { >> errors.new("mmproj.gguf: truncated tensor header") }
-        gt := read_u32_le(raw, pos)
-        off := read_u64_le(raw, pos + 4)
+        gt := common.read_u32_le(raw, pos)
+        off := common.read_u64_le(raw, pos + 4)
         pos += 12
         ts.push(GgufVisTensor{name: ~tname, dims: ~dims, gtype: gt, n_elems: nelems, offset: off})
     }
@@ -573,7 +499,7 @@ fn load_mmproj_gguf(raw &string, expected_proj_dim int) VisionEncoder {
     pe_idx := vis_gguf_find_tensor(&ts, "v.position_embd.weight")
     if pe_idx >= 0 && hid > 0 && ts[pe_idx].n_elems == (n_patches + 1) * hid {
         pos_cnt = n_patches + 1
-        if class_embd.len == 0 { class_embd = alloc_zeros(hid) }
+        if class_embd.len == 0 { class_embd = common.alloc_zeros(hid) }
     }
     pos_emb := vis_gguf_load_req(raw, data_base, &ts, "v.position_embd.weight", pos_cnt * hid) >>>
     has_pre_ln := vis_gguf_find_tensor(&ts, "v.pre_ln.weight") >= 0
@@ -675,32 +601,32 @@ pub fn load_mmproj(path string, expected_proj_dim int) VisionEncoder {
         << load_mmproj_gguf(&raw, expected_proj_dim) >>>
     }
     if raw.len < 8 { >> errors.new("mmproj: invalid safetensors file") }
-    hlen := read_u64_le(&raw, 0)
+    hlen := common.read_u64_le(&raw, 0)
     if hlen <= 0 || hlen > raw.len - 8 { >> errors.new("mmproj: invalid safetensors header") }
     base := 8 + hlen
     hstr := raw[8:base]
     doc := json.parse(&hstr) >>>
     root := doc.root()
     if !doc.is_dict(root) { >> errors.new("mmproj: invalid safetensors JSON") }
-    meta := doc_get_or(&doc, root, "__metadata__", -1)
+    meta := common.doc_get_or(&doc, root, "__metadata__", -1)
     if meta < 0 || !doc.is_dict(meta) { >> errors.new("mmproj: missing __metadata__") }
-    img_sz := meta_int(&doc, meta, "vision.image_size") >>>
-    patch_sz := meta_int(&doc, meta, "vision.patch_size") >>>
-    in_c := meta_int(&doc, meta, "vision.in_channels") >>>
-    hid := meta_int(&doc, meta, "vision.hidden_size") >>>
-    nl := meta_int(&doc, meta, "vision.num_layers") >>>
-    nh := meta_int(&doc, meta, "vision.num_heads") >>>
-    ffn_d := meta_int(&doc, meta, "vision.ffn_dim") >>>
-    proj_d := meta_int(&doc, meta, "vision.proj_dim") >>>
-    ln_eps_f := f32(try_parse_f64_or(&doc_str_or(&doc, meta, "vision.ln_eps", "1e-5"), 0.00001))
+    img_sz := common.meta_int(&doc, meta, "vision.image_size") >>>
+    patch_sz := common.meta_int(&doc, meta, "vision.patch_size") >>>
+    in_c := common.meta_int(&doc, meta, "vision.in_channels") >>>
+    hid := common.meta_int(&doc, meta, "vision.hidden_size") >>>
+    nl := common.meta_int(&doc, meta, "vision.num_layers") >>>
+    nh := common.meta_int(&doc, meta, "vision.num_heads") >>>
+    ffn_d := common.meta_int(&doc, meta, "vision.ffn_dim") >>>
+    proj_d := common.meta_int(&doc, meta, "vision.proj_dim") >>>
+    ln_eps_f := f32(common.try_parse_f64_or(&common.doc_str_or(&doc, meta, "vision.ln_eps", "1e-5"), 0.00001))
     if img_sz <= 0 || patch_sz <= 0 || img_sz % patch_sz != 0 || in_c <= 0 || hid <= 0 || nl <= 0 || nh <= 0 || hid % nh != 0 || ffn_d <= 0 {
         >> errors.new("mmproj: invalid vision dimensions in metadata")
     }
     if expected_proj_dim > 0 && proj_d != expected_proj_dim {
         >> errors.new("mmproj proj_dim (" + str(proj_d) + ") != model dim (" + str(expected_proj_dim) + ")")
     }
-    mean_s := doc_str_or(&doc, meta, "vision.image_mean", "")
-    std_s := doc_str_or(&doc, meta, "vision.image_std", "")
+    mean_s := common.doc_str_or(&doc, meta, "vision.image_mean", "")
+    std_s := common.doc_str_or(&doc, meta, "vision.image_std", "")
     img_mean := parse_f32_csv(&mean_s, in_c, f32(0.0)) >>>
     img_std := parse_f32_csv(&std_s, in_c, f32(1.0)) >>>
     for ci in 0:img_std.len {
@@ -759,11 +685,11 @@ pub fn load_mmproj(path string, expected_proj_dim int) VisionEncoder {
 
 fn resize_chw_bilinear(src &[]f32, src_c int, src_h int, src_w int, dst_c int, dst_h int, dst_w int) []f32 {
     if src_c == dst_c && src_h == dst_h && src_w == dst_w && src.len == dst_c * dst_h * dst_w {
-        $cp := alloc_zeros(src.len)
+        $cp := common.alloc_zeros(src.len)
         for i in 0:src.len { cp[i] = src[i] }
         << cp
     }
-    $out := alloc_zeros(dst_c * dst_h * dst_w)
+    $out := common.alloc_zeros(dst_c * dst_h * dst_w)
     src_hw := src_h * src_w
     dst_hw := dst_h * dst_w
     for c in 0:dst_c {
@@ -812,7 +738,7 @@ fn rgba_to_chw(img &image.RGBA) []f32 {
         >> errors.new("vision: decoded empty image dimensions")
     }
     hw := w * h
-    $chw := alloc_zeros(3 * hw)
+    $chw := common.alloc_zeros(3 * hw)
     inv_255 := 1.0 / 255.0
     for y in 0:h {
         for x in 0:w {
@@ -895,7 +821,7 @@ fn decode_image_bytes(raw &string, target_c int, target_h int, target_w int) []f
         if w <= 0 || h <= 0 || maxv <= 0 {
             >> errors.new("image: invalid PPM dimensions")
         }
-        $chw := alloc_zeros(3 * w * h)
+        $chw := common.alloc_zeros(3 * w * h)
         hw := w * h
         inv_m := 1.0 / f64(maxv)
         if is_p6 {
@@ -925,17 +851,17 @@ fn decode_image_bytes(raw &string, target_c int, target_h int, target_w int) []f
         << resize_chw_bilinear(&chw, 3, h, w, target_c, target_h, target_w)
     }
     if raw.len >= 54 && (raw[0] & 255) == 66 && (raw[1] & 255) == 77 {
-        pix_off := read_u32_le(raw, 10)
-        w := read_u32_le(raw, 18)
-        raw_h := read_u32_le(raw, 22)
+        pix_off := common.read_u32_le(raw, 10)
+        w := common.read_u32_le(raw, 18)
+        raw_h := common.read_u32_le(raw, 22)
         $h := raw_h
         $top_down := false
         if raw_h > 0x7fffffff {
             h = (0x100000000 - raw_h) & 0x7fffffff
             top_down = true
         }
-        bpp := read_u16_le(raw, 28)
-        comp := read_u32_le(raw, 30)
+        bpp := common.read_u16_le(raw, 28)
+        comp := common.read_u32_le(raw, 30)
         if w <= 0 || h <= 0 || bpp != 24 || comp != 0 {
             >> errors.new("image: BMP requires uncompressed 24-bit RGB")
         }
@@ -943,7 +869,7 @@ fn decode_image_bytes(raw &string, target_c int, target_h int, target_w int) []f
         if pix_off < 0 || pix_off + stride * h > raw.len {
             >> errors.new("image: truncated BMP payload")
         }
-        $chw := alloc_zeros(3 * w * h)
+        $chw := common.alloc_zeros(3 * w * h)
         hw := w * h
         inv_255 := 1.0 / 255.0
         for row in 0:h {
@@ -993,8 +919,8 @@ fn ascii_lower_str(s &string) string {
 
 fn extract_url_host(spec &string) string {
     $start := 0
-    if starts_with(spec, "http://") { start = 7 }
-    else if starts_with(spec, "https://") { start = 8 }
+    if common.starts_with(spec, "http://") { start = 7 }
+    else if common.starts_with(spec, "https://") { start = 8 }
     $auth_end := spec.len
     for i in start:spec.len {
         b := (*spec)[i] & 255
@@ -1058,7 +984,7 @@ fn parse_ipv4_octets(host &string) []int {
 fn is_loopback_host(host &string) bool {
     if host.len == 0 { << false }
     if *host == "localhost" || *host == "::1" || *host == "0:0:0:0:0:0:0:1" { << true }
-    if starts_with(host, "::ffff:") {
+    if common.starts_with(host, "::ffff:") {
         sub := (*host)[7:host.len]
         << is_loopback_host(&sub)
     }
@@ -1072,11 +998,11 @@ fn is_loopback_host(host &string) bool {
 fn is_private_or_metadata_host(host &string) bool {
     if host.len == 0 { << true }
     if *host == "metadata" || *host == "metadata.google.internal" || *host == "instance-data" { << true }
-    if starts_with(host, "::ffff:") {
+    if common.starts_with(host, "::ffff:") {
         sub := (*host)[7:host.len]
         << is_private_or_metadata_host(&sub)
     }
-    if *host == "::" || starts_with(host, "fe80:") || starts_with(host, "fc") || starts_with(host, "fd") {
+    if *host == "::" || common.starts_with(host, "fe80:") || common.starts_with(host, "fc") || common.starts_with(host, "fd") {
         << true
     }
     octs := parse_ipv4_octets(host)
@@ -1097,7 +1023,7 @@ pub fn load_image_rgb_chw_with_policy(spec &string, cfg &VisionConfig, pol &Imag
     target_h := cfg.image_size
     target_w := cfg.image_size
     $chw := []f32{}
-    if starts_with(spec, "rgb:") {
+    if common.starts_with(spec, "rgb:") {
         rest := (*spec)[4:spec.len]
         $parts := []string{}
         $st := 0
@@ -1117,11 +1043,11 @@ pub fn load_image_rgb_chw_with_policy(spec &string, cfg &VisionConfig, pol &Imag
         $raw_chw := []f32{}
         raw_chw.reserve(expected)
         for pi in 2:parts.len {
-            v := parse_f64_str(&parts[pi]) >>>
+            v := common.parse_f64_str(&parts[pi]) >>>
             raw_chw.push(f32(v))
         }
         chw = resize_chw_bilinear(&raw_chw, target_c, h, w, target_c, target_h, target_w)
-    } else if starts_with(spec, "data:") {
+    } else if common.starts_with(spec, "data:") {
         $comma := -1
         for i in 0:spec.len {
             if ((*spec)[i] & 255) == 44 {
@@ -1133,7 +1059,7 @@ pub fn load_image_rgb_chw_with_policy(spec &string, cfg &VisionConfig, pol &Imag
         b64 := (*spec)[(comma + 1):spec.len]
         decoded := base64.decode_string(b64) >>>
         chw = decode_image_bytes(&decoded, target_c, target_h, target_w) >>>
-    } else if starts_with(spec, "http://") || starts_with(spec, "https://") {
+    } else if common.starts_with(spec, "http://") || common.starts_with(spec, "https://") {
         if !pol.allow_remote {
             >> errors.new("remote image URLs are disabled by server policy: " + (*spec))
         }
@@ -1174,8 +1100,8 @@ fn load_image_rgb_chw(spec &string, cfg &VisionConfig) []f32 {
 }
 
 fn vision_layernorm_rows(out $&[]f32, x &[]f32, w &[]f32, b &[]f32, rows int, dim int, eps f64) {
-    $in_row := alloc_zeros(dim)
-    $out_row := alloc_zeros(dim)
+    $in_row := common.alloc_zeros(dim)
+    $out_row := common.alloc_zeros(dim)
     for r in 0:rows {
         off := r * dim
         for i in 0:dim { in_row[i] = x[off + i] }
@@ -1211,12 +1137,12 @@ pub fn encode_image(ve &VisionEncoder, img_chw &[]f32) []f32 {
     head_dim := hid / cfg.num_heads
     eps := f64(cfg.ln_eps)
 
-    $patch_out := alloc_zeros(n_patches * hid)
+    $patch_out := common.alloc_zeros(n_patches * hid)
     tensor.conv2d_patch_embed_f32($&patch_out, img_chw, &ve.patch_w, &ve.patch_b, cfg.in_channels, cfg.image_size, cfg.image_size, hid, cfg.patch_size)
     has_cls := ve.class_embd.len == hid && ve.pos_emb.len == (n_patches + 1) * hid
     $n_seq := n_patches
     if has_cls { n_seq = n_patches + 1 }
-    $h := alloc_zeros(n_seq * hid)
+    $h := common.alloc_zeros(n_seq * hid)
     if has_cls {
         for i in 0:hid { h[i] = ve.class_embd[i] + ve.pos_emb[i] }
         for i in 0:(n_patches * hid) { h[hid + i] = patch_out[i] + ve.pos_emb[hid + i] }
@@ -1224,18 +1150,18 @@ pub fn encode_image(ve &VisionEncoder, img_chw &[]f32) []f32 {
         for i in 0:(n_patches * hid) { h[i] = patch_out[i] + ve.pos_emb[i] }
     }
 
-    $norm_buf := alloc_zeros(n_seq * hid)
+    $norm_buf := common.alloc_zeros(n_seq * hid)
     if ve.has_pre_ln {
         vision_layernorm_rows($&norm_buf, &h, &ve.pre_ln_w, &ve.pre_ln_b, n_seq, hid, eps)
         for i in 0:(n_seq * hid) { h[i] = norm_buf[i] }
     }
-    $q := alloc_zeros(n_seq * hid)
-    $k := alloc_zeros(n_seq * hid)
-    $v := alloc_zeros(n_seq * hid)
-    $attn := alloc_zeros(n_seq * hid)
-    $proj := alloc_zeros(n_seq * hid)
-    $fc1 := alloc_zeros(n_seq * ffn_d)
-    $fc1_act := alloc_zeros(n_seq * ffn_d)
+    $q := common.alloc_zeros(n_seq * hid)
+    $k := common.alloc_zeros(n_seq * hid)
+    $v := common.alloc_zeros(n_seq * hid)
+    $attn := common.alloc_zeros(n_seq * hid)
+    $proj := common.alloc_zeros(n_seq * hid)
+    $fc1 := common.alloc_zeros(n_seq * ffn_d)
+    $fc1_act := common.alloc_zeros(n_seq * ffn_d)
 
     for l in 0:ve.layers.len {
         vl := &ve.layers[l]
@@ -1255,18 +1181,18 @@ pub fn encode_image(ve &VisionEncoder, img_chw &[]f32) []f32 {
     }
 
     vision_layernorm_rows($&norm_buf, &h, &ve.post_ln_w, &ve.post_ln_b, n_seq, hid, eps)
-    $post_patches := alloc_zeros(n_patches * hid)
+    $post_patches := common.alloc_zeros(n_patches * hid)
     $cls_off := 0
     if has_cls { cls_off = hid }
     for i in 0:(n_patches * hid) { post_patches[i] = norm_buf[cls_off + i] }
 
-    $mm1 := alloc_zeros(n_patches * proj_hid)
+    $mm1 := common.alloc_zeros(n_patches * proj_hid)
     vision_linear_rows($&mm1, &post_patches, &ve.mm0_w, &ve.mm0_b, n_patches, proj_hid, hid)
     if !ve.has_mlp2 {
         << mm1
     }
-    $mm1_act := alloc_zeros(n_patches * proj_hid)
-    $out := alloc_zeros(n_patches * proj_d)
+    $mm1_act := common.alloc_zeros(n_patches * proj_hid)
+    $out := common.alloc_zeros(n_patches * proj_d)
     tensor.gelu_f32($&mm1_act, &mm1, n_patches * proj_hid)
     vision_linear_rows($&out, &mm1_act, &ve.mm2_w, &ve.mm2_b, n_patches, proj_d, proj_hid)
     << out

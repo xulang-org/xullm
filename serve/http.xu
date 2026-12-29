@@ -1,0 +1,211 @@
+@serve
+
+#encoding/json
+#errors
+#net
+#net/http
+#os
+
+pub struct ServeResponse {
+    pub status int
+    pub body string
+    pub is_stream bool
+    pub content_type string
+}
+
+pub struct ServeRequest {
+    pub method string
+    pub path string
+    pub body string
+    pub reply chan ServeResponse
+    pub stream_ch chan string
+    pub cancel_ch chan int
+}
+
+fn json_error_body(msg string) string {
+    << "{\"error\":{\"message\":" + json.quote(&msg) + "}}"
+}
+
+fn write_all_fd(fd int, data &string) int {
+    $off := 0
+    while off < data.len {
+        chunk := (*data)[off:data.len]
+        n := net.conn_write(fd, &chunk) >>>
+        if n <= 0 { >> errors.new("short socket write") }
+        off += n
+    }
+    << off
+}
+
+fn try_signal_cancel(cancel chan int) {
+    select {
+        cancel <- 1 {}
+        else {}
+    }
+}
+
+fn check_cancelled(cancel chan int) bool {
+    select {
+        _ := <-cancel { << true }
+        else { << false }
+    }
+}
+
+fn send_stream_msg(ch chan string, cancel chan int, msg string) bool {
+    select {
+        _ := <-cancel { << false }
+        ch <- msg { << true }
+    }
+}
+
+fn try_send_stream(ch chan string, msg string) {
+    select {
+        ch <- msg {}
+        else {}
+    }
+}
+
+fn http_status_reason(status int) string {
+    if status == 200 { << "OK" }
+    if status == 204 { << "No Content" }
+    if status == 400 { << "Bad Request" }
+    if status == 401 { << "Unauthorized" }
+    if status == 404 { << "Not Found" }
+    if status == 500 { << "Internal Server Error" }
+    << "OK"
+}
+
+fn write_cors_typed(fd int, status int, content_type &string, body &string) int {
+    head := "HTTP/1.1 " + str(status) + " " + http_status_reason(status) +
+            "\r\nContent-Type: " + (*content_type) + "\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n" +
+            "Content-Length: " + str(body.len) + "\r\nConnection: close\r\n\r\n"
+    _ := write_all_fd(fd, &head) >>>
+    if body.len > 0 {
+        _ := write_all_fd(fd, body) >>>
+    }
+    << 0
+}
+
+fn write_cors_json(fd int, status int, body &string) int {
+    ct := "application/json"
+    << write_cors_typed(fd, status, &ct, body) >>>
+}
+
+fn enable_nosigpipe(fd int) int {
+    // Darwin: SOL_SOCKET = 0xffff (65535), SO_NOSIGPIPE = 0x1022 (4130).
+    if xu_target_os() == 0 {
+        _ := os.setsockopt_int(fd, 65535, 4130, 1) >>> (_) { << 0 }
+    }
+    << 0
+}
+
+fn peer_disconnected(fd int) bool {
+    ready := os.socket_poll(fd, 1) >>> (_) { << true }
+    if ready != 0 {
+        probe := net.conn_read(fd, 1) >>> (_) { << true }
+        if probe.len == 0 { << true }
+    }
+    << false
+}
+
+fn serve_conn_worker(fd int, req_ch chan ServeRequest, api_key string, enable_ui bool) {
+    _ := enable_nosigpipe(fd)
+    $hreq := http.new_request()
+    _ := hreq.read(fd) >>> (_) {
+        _ := net.conn_close(fd) >>> (_) { << }
+        <<
+    }
+    method := hreq.method()
+    path := hreq.path()
+    if method == "OPTIONS" {
+        preflight := "HTTP/1.1 204 No Content\r\n" +
+                     "Access-Control-Allow-Origin: *\r\n" +
+                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+                     "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n" +
+                     "Content-Length: 0\r\nConnection: close\r\n\r\n"
+        _ := write_all_fd(fd, &preflight) >>> (_) {
+            _ := net.conn_close(fd) >>> (_) { << }
+            <<
+        }
+        _ := net.conn_close(fd) >>> (_) { << }
+        <<
+    }
+    if enable_ui && method == "GET" && (path == "/" || path == "/index.html") {
+        page := webui_html()
+        ct := "text/html; charset=utf-8"
+        _ := write_cors_typed(fd, 200, &ct, &page) >>> (_) {
+            _ := net.conn_close(fd) >>> (_) { << }
+            <<
+        }
+        _ := net.conn_close(fd) >>> (_) { << }
+        <<
+    }
+    if api_key.len > 0 && path != "/health" {
+        expected := "Bearer " + api_key
+        if hreq.header("Authorization") != expected && hreq.header("x-api-key") != api_key {
+            err_body := json_error_body("unauthorized")
+            _ := write_cors_json(fd, 401, &err_body) >>> (_) {
+                _ := net.conn_close(fd) >>> (_) { << }
+                <<
+            }
+            _ := net.conn_close(fd) >>> (_) { << }
+            <<
+        }
+    }
+    rch := chan ServeResponse{cap: 1}
+    sch := chan string{cap: 64}
+    cch := chan int{cap: 1}
+    req_ch <- ServeRequest{method: method, path: path, body: hreq.body(), reply: rch, stream_ch: sch, cancel_ch: cch}
+    resp := <-rch
+    if resp.is_stream {
+        $sct := resp.content_type + ""
+        if sct.len == 0 { sct = "text/event-stream; charset=utf-8" }
+        hdr := "HTTP/1.1 200 OK\r\nContent-Type: " + sct + "\r\n" +
+               "Cache-Control: no-cache\r\n" +
+               "Access-Control-Allow-Origin: *\r\n" +
+               "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n" +
+               "Connection: close\r\n\r\n"
+        _ := write_all_fd(fd, &hdr) >>> (_) {
+            try_signal_cancel(cch)
+            _ := net.conn_close(fd) >>> (_) { << }
+            <<
+        }
+        for {
+            chunk := <-sch
+            if chunk.len == 0 { <- }
+            if peer_disconnected(fd) {
+                try_signal_cancel(cch)
+                _ := net.conn_close(fd) >>> (_) { << }
+                <<
+            }
+            _ := write_all_fd(fd, &chunk) >>> (_) {
+                try_signal_cancel(cch)
+                _ := net.conn_close(fd) >>> (_) { << }
+                <<
+            }
+        }
+        _ := net.conn_close(fd) >>> (_) { << }
+        <<
+    }
+    $ct := resp.content_type + ""
+    if ct.len == 0 { ct = "application/json" }
+    _ := write_cors_typed(fd, resp.status, &ct, &resp.body) >>> (_) {
+        _ := net.conn_close(fd) >>> (_) { << }
+        <<
+    }
+    _ := net.conn_close(fd) >>> (_) { << }
+}
+
+pub fn serve_http_loop(srv http.Server, req_ch chan ServeRequest, api_key string, enable_ui bool) {
+    for {
+        fd := srv.accept() >>> (_) { << }
+        xu serve_conn_worker(fd, req_ch, api_key, enable_ui)
+    }
+}
+
+pub fn start_http_loop(srv http.Server, req_ch chan ServeRequest, api_key string, enable_ui bool) {
+    xu serve_http_loop(srv, req_ch, api_key, enable_ui)
+}

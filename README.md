@@ -8,7 +8,17 @@ It provides a `llama.cpp`-style single-binary CLI and OpenAI/Anthropic/Ollama-co
 
 ## Package Layout
 
-- [main.xu](main.xu): Entrypoint (`@main`), model loaders (`GGUF` / SafeTensors / HF sharded directories), paged KV cache, SIMD/fusion forward kernels, multi-threaded CPU thread pool (`--threads N`), continuous batching HTTP/SSE server, LoRA/DPO/GRPO/RLVR/Distillation trainers, speculative decoding, and perplexity evaluation.
+- [main.xu](main.xu): Thin `@main` entrypoint delegating to `@cli`.
+- [common/](common/) (`@common`): Zero-internal-dependency binary LE, text/JSON helpers, and GGUF metadata I/O constants (`binary.xu`, `text.xu`, `gguf_io.xu`).
+- [mcore/](mcore/) (`@mcore`): Core model config/types, paged KV cache with Mamba snapshots, reusable `InferScratch`, and RoPE/YaRN table builders (`types.xu`, `kv.xu`, `scratch.xu`, `rope.xu`).
+- [tokenizer/](tokenizer/) (`@tokenizer`) & [sampler/](sampler/) (`@sampler`): SentencePiece/GPT-2 BPE encoding, tool-call/think-tag parsing, chat templates (`ChatML`/`Llama-3`/`Gemma`/`Gemma-4`/`Mistral`), sampling, logit bias/softcap, JSON state masking, and logprobs.
+- [engine/](engine/) (`@engine`): MIR `--tensor-fusion` SIMD kernels (`kernels.xu`), CPU/compact dispatch (`dispatch.xu`), transformer/MoE/MLA/Mamba/Gemma-4 forward (`forward.xu`), prefill/continuous batching (`batch.xu`), generation/perplexity/inspect/speculative decoding (`generate.xu`).
+- [loader/](loader/) (`@loader`): Unified SafeTensors/mmap loader (`safetensors.xu`), modular GGUF v2/v3 loader (`gguf_header.xu`, `gguf.xu`), HF sharded dir loader (`hf.xu`), LoRA adapter load/merge (`lora.xu`), and staged Metal init/streaming planner (`metal_init.xu`).
+- [serve/](serve/) (`@serve`): HTTP/SSE connection loop (`http.xu`), built-in zero-dependency Web Chat UI (`webui.xu`), OpenAI/Anthropic/Responses/Ollama request parsers & formatters (`protocol.xu`), and `ServeSlot`-based continuous batching scheduler (`scheduler.xu`).
+- [train/](train/) (`@train`): Shared `LoraTrainCtx` (`common.xu`) with SFT (`sft.xu`), DPO (`dpo.xu`), GRPO/RLVR (`rl.xu`), and logit distillation (`distill.xu`) trainers.
+- [cli/](cli/) (`@cli`): Command help (`help.xu`), `CliOptions` flag parser with natural float flags & typo suggestions (`options.xu`), `run`/`chat` interactive REPL (`chat.xu`), and per-command handlers (`commands.xu`).
+- [gpu_metal/](gpu_metal/) (`@gpu_metal`): Standalone Apple Metal backend (`mod.xu`, `encode.xu`, `forward.xu`, `shaders.xu`, `stream.xu`) with zero internal package dependencies.
+- [mt/mod.xu](mt/mod.xu) (`@mt`): Standalone multi-threaded CPU scratch/kernel helpers.
 - [vision/mod.xu](vision/mod.xu) (`@vision`): `--mmproj` ViT+MLP vision encoder supporting both SafeTensors projectors and `mmproj.gguf` (`F32`/`F16`/`BF16`), native `#image/png`, `#image/jpeg`, PPM (`P6`/`P3`), 24-bit BMP, base64 `data:` URI, `http(s)://` URL, and `rgb:` decoding with configurable SSRF/LFI image loading policy (`ImageLoadPolicy`), bilinear resizing, channel normalization, and multi-image embedding extraction.
 - [gbnf/mod.xu](gbnf/mod.xu) (`@gbnf`): GBNF grammar compiler, Trie-indexed `VocabIndex` + `GbnfMaskCache` (`grammar_hash` keyed), and native JSON Schema → GBNF compiler (`--json-schema` CLI & `response_format` / `text.format` `json_schema` HTTP enforcement, including `$ref`/`$defs`, `allOf`, `anyOf`/`oneOf`, `enum`/`const`, `pattern`, and numeric/length/item bounds).
 - [quantize/mod.xu](quantize/mod.xu) (`@quantize`): Multi-source offline GGUF v3 quantizer accepting single-file SafeTensors (`F32`/`F16`/`BF16`), HuggingFace directories (sharded/single + `config.json` + `tokenizer.json` + `tokenizer_config.json`), or existing `GGUF` files, emitting `q4_0`, `q8_0`, `q4_k`, `q5_k`, `q6_k`, `q4_k_m`, and `q5_k_m`.
@@ -35,6 +45,21 @@ Build options:
 - `make bench-cpp` compares `xullm` against Clang C++ (`-O3` / `-O3 -ffast-math`).
 - `make bench-llamacpp MODEL=/path/to/model.gguf` compares tokenizer, greedy parity, throughput, load time, and memory footprint against `llama.cpp`.
 
+## Quick Start
+
+```sh
+# One-shot streaming generation (auto Metal GPU, auto threads, ctx=4096, f16 KV, auto template)
+./build/xullm run model.gguf "Explain paged attention in 3 bullets."
+
+# Interactive multi-turn chat REPL with KV prefix reuse & slash commands (/help, /reset, /stats)
+./build/xullm chat model.gguf -s "Be concise."
+
+# OpenAI/Anthropic/Responses/Ollama server + built-in Web Chat UI at http://127.0.0.1:8080/
+./build/xullm serve model.gguf --host 127.0.0.1 --port 8080 --gpu --kv-dtype f16
+```
+
+Cached model names stored under `~/.xu/models` (or `--models-dir`) work directly without `.gguf`: `xullm run gemma4 "Hello"`. `models pull <url|hf://org/repo/file.gguf>` auto-infers the local filename.
+
 ## CLI Usage
 
 ```sh
@@ -42,21 +67,22 @@ Build options:
 ./build/xullm <command> --help
 ./build/xullm --version
 
-./build/xullm <verify|verify-f32act|bench|bench-f32act|generate|perplexity|inspect|merge-lora|quantize|models|serve|train-lora|train-dpo|train-grpo|train-rlvr|train-distill> <model_dir|model.safetensors|model.gguf> [args...] \
-  [--ctx N] [--stride N] [--kv-dtype f32|f16|bf16|q8_0|fp8_e4m3fn|...] [--threads N] [--rope-type auto|norm|neox] [--max-slots N] [--api-key K] \
-  [--lora PATH] [--lora-scale F] [--draft PATH] [--draft-k N] [--grammar PATH_OR_GBNF] [--json-schema PATH_OR_JSON] [--gbnf-max-branches N] [--models-dir DIR] \
-  [--mmproj PATH] [--image PATH_OR_URL_OR_DATA_URI] [--allow-private-image-urls] [--block-private-image-urls] [--disable-remote-image-urls] \
-  [--type q4_0|q8_0|q4_k|q5_k|q6_k|q4_k_m|q5_k_m] [--q8k-act] [--f32-act] \
-  [--top-p N] [--min-p N] [--repeat-penalty N] [--presence-penalty N] [--frequency-penalty N] [--seed N] [--ignore-eos]
+./build/xullm <run|chat|serve|generate|perplexity|inspect|bench|verify|quantize|models|merge-lora|train-*> <model_name|path> [args...] \
+  [-p TEXT] [-s TEXT] [-n N] [-t F] [-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--greedy] [--raw] \
+  [--ctx N] [--kv-dtype f32|f16|bf16|q8_0|fp8_e4m3fn|...] [--threads N] [--gpu|--cpu|-ngl N] \
+  [--host H] [--port P] [--no-ui] [--max-slots N] [--api-key K] [-q|--quiet] [--json]
 ```
+
+Sampling flags accept natural floats (`--temp 0.7`, `--top-p 0.9`, `--min-p 0.05`, `--repeat-penalty 1.1`) as well as legacy milli-integers (`700`, `900`, `50`, `1100`). Unknown commands and flags fail loudly with typo suggestions.
 
 ## Subcommands
 
+- `run` / `chat`: Smart-default streaming generation and interactive multi-turn REPL with KV prefix reuse and slash commands (`/help`, `/reset`, `/clear`, `/system`, `/temp`, `/max-tokens`, `/stats`, `/quit`).
+- `serve`: OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`), Anthropic (`/v1/messages`), and Ollama (`/api/chat`, `/api/generate`) compatible HTTP/SSE server with built-in zero-CDN Web Chat UI (`GET /`, disable with `--no-ui`), paged KV prefix caching, SSE client-disconnect cancellation, CORS, `--api-key`, `/health`, and Prometheus `/metrics`.
 - `verify` / `verify-f32act`: Compare sequential and continuous-batch outputs bit-for-bit across paged KV slots (supports `--lora`, `--threads`, and `--mmproj --image`).
 - `bench` / `bench-f32act`: Measure load time, TTFT, p50/p99 decode latency, and single/continuous-batch throughput.
-- `generate`: Single-sequence generation with sampling penalties, `top_k`/`top_p`/`min_p`, GBNF/JSON-Schema constrained decoding, VLM `<image>` prompts, `--lora`, and speculative decoding (`--draft` / `--draft-k`).
-- `serve`: OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`), Anthropic (`/v1/messages`), and Ollama (`/api/chat`, `/api/generate`) compatible HTTP/SSE server with paged KV prefix caching, SSE client-disconnect cancellation, CORS, `--api-key`, `/health`, and Prometheus `/metrics`.
-- `perplexity` / `inspect` / `quantize` / `merge-lora` / `models`: Evaluation, model inspection, offline GGUF v3 quantization, LoRA merging, and local model cache management.
+- `generate`: Low-level single-sequence generation with `token:` telemetry, sampling penalties, `top_k`/`top_p`/`min_p`, GBNF/JSON-Schema constrained decoding, VLM `<image>` prompts, `--lora`, and speculative decoding (`--draft` / `--draft-k`).
+- `perplexity` / `inspect` (`--json`) / `quantize` / `merge-lora` / `models` (`list --json`, auto-filename `pull`, `rm`): Evaluation, model inspection, offline GGUF v3 quantization, LoRA merging, and local model cache management.
 - `train-lora` / `train-dpo` / `train-grpo` / `train-rlvr` / `train-distill`: CPU `f32` LoRA post-training suite with JSONL datasets, gradient accumulation, warmup/cosine LR schedule, checkpoint save/resume, and PEFT SafeTensors export.
 
 ## Known Limitations

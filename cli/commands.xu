@@ -1,0 +1,931 @@
+@cli
+
+#common
+#engine
+#gbnf
+#loader
+#mcore
+#models
+#os
+#os/signal
+#net/http
+#quantize
+#serve
+#strconv
+#sync/pool as sync_pool
+#tensor
+#time
+#tokenizer
+#train
+#vision
+
+fn print_metal_stats(model &mcore.Model) {
+    if !model.metal.active { << }
+    println("metal_layers:" + str(model.metal.n_gpu_layers))
+    println("metal_zero_copy:" + str(model.metal.zero_copy_kq))
+    if model.metal.streaming {
+        println("metal_stream_resident:" + str(model.metal.n_resident_layers) + "/" + str(model.metal.n_gpu_layers))
+        println("metal_stream_ring_mib:" + str(model.metal.stream_ring_bytes / (1024 * 1024)))
+    }
+    if model.metal.moe_cache_slots > 0 {
+        println("metal_moe_cache_slots:" + str(model.metal.moe_cache_slots))
+    }
+}
+
+fn print_moe_cache_counts(model &mcore.Model) {
+    if model.metal.moe_cache_slots > 0 {
+        println("metal_moe_cache_hits:" + str(model.metal.moe_cache_hits()))
+        println("metal_moe_cache_misses:" + str(model.metal.moe_cache_misses()))
+    }
+}
+
+fn new_row_cache(batch_cap int) []mcore.ForwardRow {
+    $row_cache := []mcore.ForwardRow{}
+    for _ in 0:batch_cap {
+        row_cache.push(mcore.ForwardRow{slot: 0, pos: 0, kv_offset: 0, table_offset: 0, token: -1})
+    }
+    << row_cache
+}
+
+fn detect_weight_format(model &mcore.Model) string {
+    if model.is_q4 { << "q4_0" }
+    if model.is_q8 { << "q8_0" }
+    if model.wq_off.len > 0 && model.wq_off[0] < 0 {
+        wkind := model.compact_weights.kinds[-1 - model.wq_off[0]]
+        if wkind == common.COMPACT_Q2_K { << "q2_k" }
+        if wkind == common.COMPACT_Q3_K { << "q3_k" }
+        if wkind == common.COMPACT_Q4_K { << "q4_k" }
+        if wkind == common.COMPACT_Q5_K { << "q5_k" }
+        if wkind == common.COMPACT_Q6_K { << "q6_k" }
+        if wkind == common.COMPACT_IQ3_S { << "iq3_s" }
+        if wkind == common.COMPACT_Q4_1 { << "q4_1" }
+        if wkind == common.COMPACT_Q5_0 { << "q5_0" }
+        if wkind == common.COMPACT_Q5_1 { << "q5_1" }
+        if wkind == common.COMPACT_Q8_0 { << "q8_0" }
+    }
+    << "f32"
+}
+
+fn cmd_verify(model $&mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+              sc $&mcore.InferScratch, opts &CliOptions, mode &string,
+              prompts &[][]int, gens &[]int) int {
+    use_q8 := *mode == "verify"
+    $act := "f32"
+    if (model.is_q4 || model.is_q8 || model.lm_head_q8) && use_q8 { act = "q8_0" }
+    println("format:" + detect_weight_format(model))
+    println("act_mode:" + act)
+    println("vocab_size:" + str(model.vocab.len))
+    print_metal_stats(model)
+    if model.is_moe { println("expert_count:" + str(model.cfg.expert_count)) }
+    if model.is_mamba { println("is_mamba:true") }
+    if model.cfg.is_gemma4 { println("is_gemma4:true") }
+    if model.cfg.rope_scaling_type.len > 0 { println("rope_scaling:" + model.cfg.rope_scaling_type) }
+
+    $seq_results := []mcore.ClientResult{}
+    for r in 0:prompts.len {
+        $res := engine.run_single_request(model, kv, row_cache, sc, &prompts[r], gens[r], use_q8) >>> (err) {
+            eprintln("verify error: " + err.msg())
+            << 1
+        }
+        res.req_id = r
+        println(engine.format_result("seq", &res))
+        seq_results.push(~res)
+    }
+
+    batch_results := engine.run_continuous_batch(model, kv, row_cache, sc, prompts, gens, use_q8) >>> (err) {
+        eprintln("cb error: " + err.msg())
+        << 1
+    }
+    for r in 0:batch_results.len {
+        println(engine.format_result("cb", &batch_results[r]))
+        if batch_results[r].tokens.len != seq_results[r].tokens.len { << 2 }
+        for i in 0:batch_results[r].tokens.len {
+            if batch_results[r].tokens[i] != seq_results[r].tokens[i] ||
+               batch_results[r].logit_bits[i] != seq_results[r].logit_bits[i] {
+                << 3
+            }
+        }
+    }
+    println("kv_free_after:" + str(kv.free_top) + "/" + str(kv.num_blocks))
+    print_moe_cache_counts(model)
+    println("kv_allocs:" + str(kv.alloc_count))
+    println("kv_storage_bytes:" + str(kv.storage_bytes))
+    println("compact_weight_bytes:" + str(model.compact_weights.total_bytes))
+    if kv.free_top != kv.num_blocks { << 4 }
+    if model.vision.active && opts.image_args.len > 0 {
+        mm_emb := vision.encode_specs(&model.vision, &opts.image_args) >>> (err) {
+            eprintln("vision error: " + err.msg())
+            << 1
+        }
+        n_img := mm_emb.len / model.cfg.dim
+        println("vision_tokens:" + str(n_img))
+        $mm_toks := []int{}
+        $mm_bits := []int{}
+        first_mm := engine.forward_prefill_embeddings(model, kv, row_cache, sc, 0, &mm_emb, n_img, 0, use_q8, prompts[0].len == 0) >>> (err) {
+            mcore.kv_free_slot(kv, 0)
+            eprintln("mm prefill error: " + err.msg())
+            << 1
+        }
+        $nxt_mm := first_mm
+        if prompts[0].len > 0 {
+            nxt_mm = engine.forward_prefill_batch(model, kv, row_cache, sc, 0, &prompts[0], n_img, use_q8, true, true) >>> (err) {
+                mcore.kv_free_slot(kv, 0)
+                eprintln("mm prompt prefill error: " + err.msg())
+                << 1
+            }
+        }
+        mm_toks.push(nxt_mm)
+        mm_bits.push(common.bits(sc.logits[nxt_mm]))
+        $mm_pos := n_img + prompts[0].len
+        for _ in 1:gens[0] {
+            if mm_pos >= model.cfg.max_seq_len { <- }
+            nxt_mm = engine.forward_token(model, kv, sc, 0, nxt_mm, mm_pos, use_q8, true) >>> (err) {
+                mcore.kv_free_slot(kv, 0)
+                eprintln("mm decode error: " + err.msg())
+                << 1
+            }
+            mm_toks.push(nxt_mm)
+            mm_bits.push(common.bits(sc.logits[nxt_mm]))
+            mm_pos += 1
+        }
+        mcore.kv_free_slot(kv, 0)
+        mm_res := mcore.ClientResult{req_id: 0, tokens: ~mm_toks, logit_bits: ~mm_bits}
+        println(engine.format_result("mm_seq", &mm_res))
+        println("mm_kv_free_after:" + str(kv.free_top) + "/" + str(kv.num_blocks))
+        if kv.free_top != kv.num_blocks { << 4 }
+    }
+    mcore.close_model_pool(model)
+    << 0
+}
+
+fn bench_prefill_step(model &mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+                      sc $&mcore.InferScratch, metal_full bool, prompt &[]int, use_q8 bool) int {
+    << engine.forward_prefill_batch(model, kv, row_cache, sc, 0, prompt, 0, use_q8, true, !metal_full) >>>
+}
+
+fn bench_token_step(model &mcore.Model, kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+                    metal_full bool, tok int, pos int, use_q8 bool) int {
+    << engine.forward_token(model, kv, sc, 0, tok, pos, use_q8, !metal_full) >>>
+}
+
+fn cmd_bench(model $&mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+             sc $&mcore.InferScratch, opts &CliOptions, mode &string, load_ns int,
+             prompts &[][]int, gens &[]int) int {
+    use_q8 := *mode == "bench"
+    $steps := 32
+    $prompt_len := 1
+    if opts.args.len > 2 {
+        s := opts.args[2]
+        steps = strconv.atoi(&s) >>> (err) {
+            eprintln("invalid steps: " + err.msg())
+            << 1
+        }
+    }
+    if opts.args.len > 4 {
+        ps := opts.args[4]
+        prompt_len = strconv.atoi(&ps) >>> (err) {
+            eprintln("invalid prompt_len: " + err.msg())
+            << 1
+        }
+    }
+
+    $bench_prompt := []int{}
+    bench_metal_full := model.metal.active && model.metal.n_gpu_layers == model.cfg.n_layers && model.metal.has_lm_head
+    if prompt_len > 1 {
+        for pi in 0:prompt_len {
+            bench_prompt.push((pi * 17 + 1) % model.cfg.vocab_size)
+        }
+        _ := bench_prefill_step(model, kv, row_cache, sc, bench_metal_full, &bench_prompt, use_q8) >>> (err) {
+            eprintln("warmup error: " + err.msg())
+            << 1
+        }
+        mcore.kv_free_slot(kv, 0)
+    } else {
+        _ := engine.run_single_request(model, kv, row_cache, sc, &prompts[0], 4, use_q8) >>> (err) {
+            eprintln("warmup error: " + err.msg())
+            << 1
+        }
+    }
+
+    ttft_start := time.now()
+    $first_tok := 0
+    if prompt_len > 1 {
+        first_tok = bench_prefill_step(model, kv, row_cache, sc, bench_metal_full, &bench_prompt, use_q8) >>> (err) {
+            eprintln("bench prefill error: " + err.msg())
+            << 1
+        }
+    } else {
+        first_tok = bench_token_step(model, kv, sc, bench_metal_full, prompts[0][0], 0, use_q8) >>> (err) {
+            eprintln("bench error: " + err.msg())
+            << 1
+        }
+    }
+    ttft_ns := time.since(ttft_start)
+
+    $decode_ns := []int{}
+    $gen_toks := []int{}
+    gen_toks.push(first_tok)
+    $tok := first_tok
+    $checksum := first_tok
+    $pos := prompt_len
+    if prompt_len <= 1 { pos = 1 }
+    total_start := time.now()
+    for _ in 1:(steps + 1) {
+        t0 := time.now()
+        if pos >= model.cfg.max_seq_len {
+            mcore.kv_free_slot(kv, 0)
+            pos = 0
+        }
+        tok = bench_token_step(model, kv, sc, bench_metal_full, tok, pos, use_q8) >>> (err) {
+            eprintln("bench error: " + err.msg())
+            << 1
+        }
+        pos += 1
+        decode_ns.push(time.since(t0))
+        gen_toks.push(tok)
+        checksum += tok
+    }
+    total_ns := time.since(total_start)
+    mcore.kv_free_slot(kv, 0)
+
+    $cb_ns := 0
+    $cb_steps := 0
+    if opts.args.len <= 3 || opts.args[3] != "single" {
+        cb_start := time.now()
+        cb_res := engine.run_continuous_batch(model, kv, row_cache, sc, prompts, gens, use_q8) >>> (err) {
+            eprintln("cb bench error: " + err.msg())
+            << 1
+        }
+        cb_ns = time.since(cb_start)
+        for r in 0:cb_res.len {
+            cb_steps += prompts[r].len + gens[r] - 1
+            for k in 0:cb_res[r].tokens.len { checksum += cb_res[r].tokens[k] }
+        }
+    }
+
+    for i in 1:decode_ns.len {
+        key := decode_ns[i]
+        $j := i - 1
+        while j >= 0 && decode_ns[j] > key {
+            decode_ns[j + 1] = decode_ns[j]
+            j -= 1
+        }
+        decode_ns[j + 1] = key
+    }
+    $p50 := 0
+    $p99 := 0
+    if decode_ns.len > 0 {
+        p50 = decode_ns[decode_ns.len / 2]
+        p99 = decode_ns[(decode_ns.len * 99) / 100]
+    }
+    $pref_toks := 1
+    if prompt_len > 1 { pref_toks = prompt_len }
+    println("load_ms:" + str(load_ns / 1000000))
+    println("prefill_tokens:" + str(pref_toks))
+    println("prefill_ns:" + str(ttft_ns))
+    println("checksum:" + str(checksum))
+    println("ttft_ns:" + str(ttft_ns))
+    println("decode_p50_ns:" + str(p50))
+    println("decode_p99_ns:" + str(p99))
+    println("decode_total_ns:" + str(total_ns))
+    println("decode_steps:" + str(steps))
+    println("cb_total_ns:" + str(cb_ns))
+    println("cb_steps:" + str(cb_steps))
+    println("tokens:" + common.join_ints(&gen_toks))
+    print_metal_stats(model)
+    print_moe_cache_counts(model)
+    mcore.close_model_pool(model)
+    << 0
+}
+
+fn cmd_merge_lora(model $&mcore.Model, model_id &string, opts &CliOptions) int {
+    if opts.args.len < 4 {
+        eprintln("usage: xullm merge-lora <base.safetensors> <lora_path> <out_merged.safetensors> [--lora-scale F]")
+        << 1
+    }
+    if !model.lora.active {
+        _ := loader.load_lora_adapter(model, opts.args[2], opts.lora_scale) >>> (err) {
+            eprintln("lora error: " + err.msg())
+            << 1
+        }
+    }
+    out_merged := opts.args[3]
+    _ := loader.run_merge_lora(model, model_id, &out_merged) >>> (err) {
+        eprintln("merge-lora error: " + err.msg())
+        << 1
+    }
+    << 0
+}
+
+fn load_sft_or_inline(model &mcore.Model, opts &CliOptions, out_path_out $&string,
+                       samples_out $&[]train.SftSample) bool {
+    if opts.dataset_arg.len > 0 {
+        if opts.args.len >= 4 { *out_path_out = opts.args[3] + "" }
+        else { *out_path_out = opts.args[2] + "" }
+        loaded := train.load_sft_dataset(model, &opts.dataset_arg) >>> (err) {
+            eprintln("dataset error: " + err.msg())
+            << false
+        }
+        for i in 0:loaded.len {
+            samples_out.push(~loaded[i])
+        }
+    } else {
+        t_ids := tokenizer.encode_prompt(model, &opts.args[2])
+        *out_path_out = opts.args[3] + ""
+        samples_out.push(train.SftSample{ids: ~t_ids, mask_start: 1})
+    }
+    << true
+}
+
+fn finish_train_cmd(model $&mcore.Model, kv &mcore.PagedKvCache) int {
+    ok := kv.free_top == kv.num_blocks
+    mcore.close_model_pool(model)
+    if !ok { << 4 }
+    << 0
+}
+
+fn cmd_train(model $&mcore.Model, kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+             opts &CliOptions, mode &string, load_ns int, use_p4 bool) int {
+    if *mode == "train-grpo" {
+        if opts.args.len < 4 {
+            eprintln("usage: xullm train-grpo <base_model> <groups_jsonl> <out_adapter.safetensors> [--clip-eps 0.2] [--kl-beta 0.04] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
+            << 1
+        }
+        grpo_ds := opts.args[2]
+        out_path := opts.args[3]
+        println("load_ms:" + str(load_ns / 1000000))
+        _ := train.run_train_grpo(model, kv, sc, &grpo_ds, &out_path, opts.clip_eps, opts.kl_beta, opts.lora_rank, opts.lora_alpha, opts.train_steps, opts.train_lr, opts.train_max_grad_norm) >>> (err) {
+            eprintln("train-grpo error: " + err.msg())
+            << 1
+        }
+        << finish_train_cmd(model, kv)
+    }
+    if *mode == "train-rlvr" {
+        if opts.args.len < 4 {
+            eprintln("usage: xullm train-rlvr <base_model> <tasks_jsonl> <out_adapter.safetensors> [--verifier contains|exact|json|math] [--group-size 4] [--gen-tokens 8] [--temp 800] [--clip-eps 0.2] [--kl-beta 0.04] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
+            << 1
+        }
+        rlvr_ds := opts.args[2]
+        out_path := opts.args[3]
+        println("load_ms:" + str(load_ns / 1000000))
+        _ := train.run_train_rlvr(model, kv, sc, &rlvr_ds, &out_path, &opts.verifier_arg, opts.group_size_arg, opts.gen_tokens_arg, opts.rlvr_temp_milli, opts.clip_eps, opts.kl_beta, opts.lora_rank, opts.lora_alpha, opts.train_steps, opts.train_lr, opts.train_max_grad_norm, opts.seed) >>> (err) {
+            eprintln("train-rlvr error: " + err.msg())
+            << 1
+        }
+        << finish_train_cmd(model, kv)
+    }
+    if *mode == "train-distill" {
+        if opts.args.len < 4 && (opts.dataset_arg.len == 0 || opts.args.len < 3) {
+            eprintln("usage: xullm train-distill <student_model> [prompt|ids:...] <out_adapter.safetensors> --teacher <teacher_model> [--dataset path.jsonl] [--distill-temp 2.0] [--distill-alpha 0.5] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
+            << 1
+        }
+        $out_path := ""
+        $samples := []train.SftSample{}
+    if !load_sft_or_inline(model, opts, $&out_path, $&samples) { << 1 }
+        println("load_ms:" + str(load_ns / 1000000))
+        _ := train.run_train_distill(model, kv, sc, &opts.teacher_arg, &samples, &out_path, opts.distill_temp, opts.distill_alpha, opts.lora_rank, opts.lora_alpha, opts.train_steps, opts.train_lr, opts.train_max_grad_norm, opts.ctx_limit, opts.kv_dtype, use_p4) >>> (err) {
+            eprintln("train-distill error: " + err.msg())
+            << 1
+        }
+        << finish_train_cmd(model, kv)
+    }
+    if *mode == "train-dpo" {
+        if opts.args.len < 4 {
+            eprintln("usage: xullm train-dpo <base_model> <pairs_jsonl|prompt|chosen|rejected> <out_adapter.safetensors> [--dpo-beta 0.1] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
+            << 1
+        }
+        dpo_spec := opts.args[2]
+        out_path := opts.args[3]
+        println("load_ms:" + str(load_ns / 1000000))
+        _ := train.run_train_dpo(model, kv, sc, &dpo_spec, &out_path, opts.dpo_beta, opts.lora_rank, opts.lora_alpha, opts.train_steps, opts.train_lr, opts.train_max_grad_norm) >>> (err) {
+            eprintln("train-dpo error: " + err.msg())
+            << 1
+        }
+        << finish_train_cmd(model, kv)
+    }
+    if opts.args.len < 4 && (opts.dataset_arg.len == 0 || opts.args.len < 3) {
+        eprintln("usage: xullm train-lora <base_model> [prompt|ids:...] <out_adapter.safetensors> [--dataset path.jsonl] [--grad-accum K] [--warmup-steps W] [--lr-schedule constant|cosine] [--lora-rank R] [--lora-alpha A] [--steps N] [--lr F] [--max-grad-norm G]")
+        << 1
+    }
+    $out_path := ""
+    $samples := []train.SftSample{}
+    if !load_sft_or_inline(model, opts, $&out_path, $&samples) { << 1 }
+    if opts.dataset_arg.len == 0 {
+        println("prompt_ids:" + common.join_ints(&samples[0].ids))
+    }
+    println("load_ms:" + str(load_ns / 1000000))
+    _ := train.run_train_lora(model, kv, sc, &samples, &out_path, opts.lora_rank, opts.lora_alpha, opts.train_steps, opts.train_lr, opts.train_max_grad_norm, opts.grad_accum, opts.warmup_steps, opts.lr_schedule == "cosine", &opts.save_ckpt_arg, &opts.resume_ckpt_arg) >>> (err) {
+        eprintln("train-lora error: " + err.msg())
+        << 1
+    }
+    << finish_train_cmd(model, kv)
+}
+
+fn cmd_perplexity(model $&mcore.Model, kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+                  opts &CliOptions, load_ns int) int {
+    if opts.args.len < 3 {
+        eprintln("usage: xullm perplexity <model> <prompt|ids:...|@filepath> [--ctx N] [--stride N]")
+        << 1
+    }
+    $src_text := opts.args[2] + ""
+    if src_text.len > 0 && (src_text[0] & 255) == 64 {
+        fpath := src_text[1:src_text.len]
+        src_text = os.read(fpath + "") >>> (err) {
+            eprintln("read error: " + err.msg())
+            << 1
+        }
+    }
+    ppl_ids := tokenizer.encode_prompt(model, &src_text)
+    println("load_ms:" + str(load_ns / 1000000))
+    _ := engine.run_perplexity(model, kv, sc, &ppl_ids, opts.stride_arg) >>> (err) {
+        eprintln("perplexity error: " + err.msg())
+        << 1
+    }
+    << finish_train_cmd(model, kv)
+}
+
+fn known_commands() []string {
+    << [
+        "run", "chat", "serve", "generate", "inspect", "perplexity",
+        "bench", "bench-f32act", "verify", "verify-f32act",
+        "quantize", "models", "merge-lora",
+        "train-lora", "train-dpo", "train-grpo", "train-rlvr", "train-distill",
+        "help", "version"
+    ]
+}
+
+fn is_known_command(cmd &string) bool {
+    cmds := known_commands()
+    for i in 0:cmds.len {
+        if cmds[i] == *cmd { << true }
+    }
+    << false
+}
+
+fn resolve_listen_addr(opts &CliOptions) string {
+    $addr := "127.0.0.1:8080"
+    if opts.args.len > 2 { addr = opts.args[2] + "" }
+    if !opts.has_host && !opts.has_port { << addr }
+    $def_host := "127.0.0.1"
+    $def_port := "8080"
+    $colon := -1
+    for i in 0:addr.len {
+        if (addr[i] & 255) == 58 { colon = i }
+    }
+    if colon >= 0 {
+        def_host = addr[0:colon]
+        def_port = addr[(colon + 1):addr.len]
+    }
+    $h := def_host
+    if opts.has_host { h = opts.host_arg + "" }
+    $p := def_port
+    if opts.has_port { p = str(opts.port_arg) }
+    $has_colon := false
+    for i in 0:h.len {
+        if (h[i] & 255) == 58 { has_colon = true }
+    }
+    if has_colon && !common.starts_with(&h, "[") {
+        h = "[" + h + "]"
+    }
+    << h + ":" + p
+}
+
+fn cmd_generate(model $&mcore.Model, kv $&mcore.PagedKvCache, row_cache $&[]mcore.ForwardRow,
+                sc $&mcore.InferScratch, opts &CliOptions, load_ns int, use_p4 bool) int {
+    $prompt_src := opts.prompt_arg + ""
+    $arg_off := 2
+    if prompt_src.len == 0 {
+        if opts.args.len < 3 {
+            eprintln("usage: xullm generate <model> <prompt|ids:...> [max_tokens] [temp] [top_k]")
+            eprintln("   or: xullm generate <model> -p <prompt> [-n max_tokens] [-t temp] [-k top_k]")
+            << 1
+        }
+        prompt_src = opts.args[2] + ""
+        arg_off = 3
+    }
+    prompt_ids := tokenizer.encode_prompt(model, &prompt_src)
+    $max_tokens := opts.max_tokens_arg
+    $temp_milli := opts.temp_milli
+    $top_k := opts.top_k_arg
+    if opts.args.len > arg_off {
+        s := opts.args[arg_off]
+        max_tokens = strconv.atoi(&s) >>> (err) {
+            eprintln("invalid max_tokens: " + err.msg())
+            << 1
+        }
+    }
+    if opts.args.len > arg_off + 1 {
+        s := opts.args[arg_off + 1]
+        if !parse_milli_str(&s, "temp", $&temp_milli) { << 1 }
+    }
+    if opts.args.len > arg_off + 2 {
+        s := opts.args[arg_off + 2]
+        top_k = strconv.atoi(&s) >>> (err) {
+            eprintln("invalid top_k: " + err.msg())
+            << 1
+        }
+    }
+    println("load_ms:" + str(load_ns / 1000000))
+    println("prompt_ids:" + common.join_ints(&prompt_ids))
+    print_metal_stats(model)
+
+    if opts.draft_arg.len > 0 {
+        $draft := loader.load_model(opts.draft_arg, opts.ctx_limit, use_p4) >>> (err) {
+            eprintln("draft load error: " + err.msg())
+            mcore.close_model_pool(model)
+            << 1
+        }
+        if opts.threads_arg > 1 {
+            draft.pool = sync_pool.new_thread_pool(opts.threads_arg)
+            draft.n_threads = draft.pool.num_threads()
+        }
+        if opts.gpu_layers_arg != 0 {
+            d_kv_f16 := opts.kv_dtype.element_bytes() == 2 && opts.kv_dtype.encode_bits(f32(1.0)) == 0x3c00
+            loader.init_model_metal($&draft, opts.gpu_layers_arg, 1, 256, d_kv_f16, 0, 6144, -1, 1, -1, model.metal.streaming)
+            if opts.gpu_pack_arg && opts.mem_budget_arg == 0 && draft.metal.active {
+                $dpk_rc := draft.metal.pack_gpu_weights() >>> (err) {
+                    eprintln("gpu_metal: draft pack_gpu_weights failed (" + err.msg() + ")")
+                    << 0
+                }
+                _ := dpk_rc
+            }
+        }
+        if draft.metal.active {
+            println("draft_metal_layers:" + str(draft.metal.n_gpu_layers))
+        }
+        $dkv_cfg := mcore.minimal_dummy_kv_cfg()
+        dkv_use_dummy := draft.metal.active && draft.metal.n_gpu_layers == draft.cfg.n_layers && draft.metal.has_lm_head
+        if !dkv_use_dummy {
+            mcore.init_model_mt_scratch($&draft, mcore.PREFILL_CHUNK)
+        }
+        $dkv := mcore.new_paged_kv_cache(&dkv_cfg, 1, opts.kv_dtype) >>> (err) {
+            eprintln("draft kv error: " + err.msg())
+            mcore.close_model_pool($&draft)
+            mcore.close_model_pool(model)
+            << 1
+        }
+        if !dkv_use_dummy {
+            dkv = mcore.new_paged_kv_cache(&draft.cfg, 1, opts.kv_dtype) >>> (err) {
+                eprintln("draft kv error: " + err.msg())
+                mcore.close_model_pool($&draft)
+                mcore.close_model_pool(model)
+                << 1
+            }
+        }
+        $drow_cache := new_row_cache(mcore.PREFILL_CHUNK)
+        $dsc := mcore.new_infer_scratch(&draft.cfg, mcore.PREFILL_CHUNK, 1, dkv_use_dummy, !draft.metal.has_embed)
+        sp := mcore.SampleParams{
+            temp_milli: temp_milli, top_k: top_k, top_p_milli: opts.top_p_milli,
+            min_p_milli: opts.min_p_milli, repeat_penalty_milli: opts.repeat_penalty_milli,
+            presence_penalty_milli: opts.presence_penalty_milli, frequency_penalty_milli: opts.frequency_penalty_milli,
+            seed: opts.seed, ignore_eos: opts.ignore_eos
+        }
+        sres := engine.run_speculative_generation(model, kv, row_cache, sc,
+                                                  &draft, $&dkv, $&drow_cache, $&dsc,
+                                                  &prompt_ids, max_tokens, &sp, opts.draft_k) >>> (err) {
+            eprintln("speculative error: " + err.msg())
+            mcore.close_model_pool($&draft)
+            mcore.close_model_pool(model)
+            << 1
+        }
+        println("prefill_ns:" + str(sres.out.prefill_ns))
+        println("decode_total_ns:" + str(sres.out.decode_ns))
+        println("generated_ids:" + common.join_ints(&sres.out.ids))
+        println("generated_text:" + sres.out.text)
+        println("spec_drafted:" + str(sres.drafted))
+        println("spec_accepted:" + str(sres.accepted))
+        println("kv_free_after:" + str(kv.free_top) + "/" + str(kv.num_blocks))
+        print_moe_cache_counts(model)
+        kv_ok := kv.free_top == kv.num_blocks && dkv.free_top == dkv.num_blocks
+        mcore.close_model_pool($&draft)
+        mcore.close_model_pool(model)
+        if !kv_ok { << 4 }
+        << 0
+    }
+
+    $gen_grammar := gbnf.empty_grammar()
+    $glim := gbnf.default_limits()
+    glim.max_branches = opts.gbnf_max_branches
+    if opts.grammar_arg.len > 0 {
+        gtxt := gbnf.read_grammar_arg(&opts.grammar_arg)
+        gen_grammar = gbnf.compile_with_limits(&gtxt, glim) >>> (err) {
+            eprintln("grammar error: " + err.msg())
+            << 1
+        }
+    } else if opts.json_schema_arg.len > 0 {
+        stxt := gbnf.read_grammar_arg(&opts.json_schema_arg)
+        gen_grammar = gbnf.compile_json_schema_with_limits(&stxt, glim) >>> (err) {
+            eprintln("json-schema error: " + err.msg())
+            << 1
+        }
+    }
+    if gen_grammar.active {
+        model.gbnf_vocab = tokenizer.build_model_gbnf_vocab(model)
+    }
+    $gen_img_list := [][]f32{}
+    $gen_n_img := 0
+    if opts.image_args.len > 0 {
+        gen_img_list = vision.encode_spec_list(&model.vision, &opts.image_args) >>> (err) {
+            eprintln("vision error: " + err.msg())
+            << 1
+        }
+        for ii in 0:gen_img_list.len {
+            gen_n_img += gen_img_list[ii].len / model.cfg.dim
+        }
+        println("vision_tokens:" + str(gen_n_img))
+    }
+    $gen_text_chunks := [][]int{}
+    if gen_n_img > 0 && !common.starts_with(&prompt_src, "ids:") && common.find_substr_from(&prompt_src, &"<image>", 0) >= 0 {
+        str_parts := tokenizer.split_on_image_marker(&prompt_src)
+        for pi in 0:str_parts.len {
+            if str_parts[pi].len == 0 {
+                gen_text_chunks.push([]int{})
+            } else {
+                gen_text_chunks.push(tokenizer.encode_prompt(model, &str_parts[pi]))
+            }
+        }
+    } else {
+        gen_text_chunks.push(~prompt_ids)
+    }
+    sp := mcore.SampleParams{
+        temp_milli: temp_milli, top_k: top_k, top_p_milli: opts.top_p_milli,
+        min_p_milli: opts.min_p_milli, repeat_penalty_milli: opts.repeat_penalty_milli,
+        presence_penalty_milli: opts.presence_penalty_milli, frequency_penalty_milli: opts.frequency_penalty_milli,
+        seed: opts.seed, ignore_eos: opts.ignore_eos
+    }
+    gen := engine.run_generation_seq(model, kv, row_cache, sc,
+                                     &gen_img_list, &gen_text_chunks,
+                                     max_tokens, &sp, true, &gen_grammar) >>> (err) {
+        eprintln("generate error: " + err.msg())
+        << 1
+    }
+    println("prefill_ns:" + str(gen.prefill_ns))
+    println("decode_total_ns:" + str(gen.decode_ns))
+    println("generated_ids:" + common.join_ints(&gen.ids))
+    println("generated_text:" + gen.text)
+    println("kv_free_after:" + str(kv.free_top) + "/" + str(kv.num_blocks))
+    print_moe_cache_counts(model)
+    << finish_train_cmd(model, kv)
+}
+
+fn cmd_serve(model $&mcore.Model, model_id &string, kv $&mcore.PagedKvCache,
+             row_cache $&[]mcore.ForwardRow, sc $&mcore.InferScratch, opts &CliOptions) int {
+    model.gbnf_vocab = tokenizer.build_model_gbnf_vocab(model)
+    _ := signal.ignore(signal.SIGPIPE) >>> (err) {
+        eprintln("signal ignore error: " + err.msg())
+        << 1
+    }
+    listen_addr := resolve_listen_addr(opts)
+    $srv := http.new_server()
+    _ := srv.listen(listen_addr) >>> (err) {
+        eprintln("listen error: " + err.msg())
+        << 1
+    }
+    bound_addr := srv.addr()
+    println("serving:http://" + bound_addr)
+    if !opts.quiet {
+        $backend := "CPU (" + str(model.n_threads) + "T)"
+        if model.metal.active {
+            backend = "Metal (" + str(model.metal.n_gpu_layers) + "/" + str(model.cfg.n_layers) + " layers)"
+        }
+        eprintln("xullm server ready | model: " + (*model_id) + " | backend: " + backend)
+        if !opts.no_ui {
+            eprintln("Web UI: http://" + bound_addr + "/")
+        }
+        eprintln("API:    http://" + bound_addr + "/v1/chat/completions")
+    }
+    bound_is_loopback := common.starts_with(&bound_addr, "127.") || common.starts_with(&bound_addr, "localhost:") || common.starts_with(&bound_addr, "[::1]:")
+    img_pol := vision.serve_image_policy(bound_is_loopback && !opts.block_private_img_urls, opts.allow_private_img_urls && !opts.block_private_img_urls, !opts.disable_remote_img_urls)
+    req_ch := chan serve.ServeRequest{cap: 16}
+    serve.start_http_loop(srv, req_ch, opts.api_key, !opts.no_ui)
+    serve.run_serve_scheduler(req_ch, model, model_id, kv, row_cache, sc,
+                              opts.top_p_milli, opts.min_p_milli, opts.repeat_penalty_milli,
+                              opts.presence_penalty_milli, opts.frequency_penalty_milli,
+                              opts.seed, opts.ignore_eos, &img_pol)
+    << 0
+}
+
+pub fn run() int {
+    raw_args := os.argv()
+    $opts := default_cli_options()
+    if !parse_cli_args(&raw_args, $&opts) { << 1 }
+
+    if opts.want_help {
+        if opts.args.len == 0 {
+            print_main_help()
+            << 0
+        }
+        if opts.args[0] == "help" {
+            if opts.args.len >= 2 { << print_cmd_help(&opts.args[1]) }
+            print_main_help()
+            << 0
+        }
+        << print_cmd_help(&opts.args[0])
+    }
+    if opts.args.len >= 1 && opts.args[0] == "help" {
+        if opts.args.len >= 2 { << print_cmd_help(&opts.args[1]) }
+        print_main_help()
+        << 0
+    }
+    if opts.want_version || (opts.args.len >= 1 && opts.args[0] == "version") {
+        println("xullm " + mcore.XULLM_VERSION)
+        << 0
+    }
+    if opts.args.len >= 1 && opts.args[0] == "models" {
+        << models.run_models_cmd(&opts.args, &opts.models_dir_arg, opts.json_out)
+    }
+    if opts.args.len >= 1 && !is_known_command(&opts.args[0]) {
+        cmds := known_commands()
+        bad := opts.args[0] + ""
+        best := common.closest_match(&bad, &cmds, 2)
+        $msg := "xullm: unknown command '" + bad + "'"
+        if best.len > 0 { msg = msg + " (did you mean '" + best + "'?)" }
+        eprintln(msg)
+        eprintln("Run 'xullm help' to see available commands.")
+        << 1
+    }
+    if opts.args.len < 2 {
+        eprintln("usage: xullm <run|chat|serve|generate|inspect|perplexity|bench|verify|quantize|models|merge-lora|train-*> <model> [args...] [options...]")
+        eprintln("Run 'xullm help' for all commands and options.")
+        << 1
+    }
+    mode := opts.args[0]
+    if mode == "quantize" {
+        if opts.args.len < 3 {
+            eprintln("usage: xullm quantize <in.safetensors|in.gguf|hf_dir> <out.gguf> [--type q4_0|q8_0|q4_k|q5_k|q6_k|q4_k_m|q5_k_m]")
+            << 1
+        }
+        in_sf := models.resolve_model_path(&opts.args[1], &opts.models_dir_arg)
+        out_gg := opts.args[2]
+        _ := quantize.run_quantize_cmd(&in_sf, &out_gg, &opts.qtype_arg) >>> (err) {
+            eprintln("quantize error: " + err.msg())
+            << 1
+        }
+        << 0
+    }
+
+    if mode == "run" || mode == "chat" {
+        if !opts.has_gpu && !opts.force_cpu && xu_target_os() == 0 && xu_target_arch() == mcore.ARCH_ARM64 {
+            opts.gpu_layers_arg = -1
+        }
+        if !opts.has_threads {
+            opts.threads_arg = sync_pool.cpu_count()
+        }
+        if !opts.has_ctx {
+            opts.ctx_limit = 4096
+        }
+        if !opts.has_kv_dtype && opts.gpu_layers_arg != 0 {
+            f16_name := "f16"
+            opts.kv_dtype = tensor.dtype_named(&f16_name) >>> (_) { tensor.dtype_f32() }
+        }
+        if !opts.has_max_tokens {
+            opts.max_tokens_arg = 512
+        }
+        if opts.greedy {
+            opts.temp_milli = 0
+        } else if !opts.has_temp {
+            opts.temp_milli = 700
+        }
+    }
+    if opts.force_cpu {
+        opts.gpu_layers_arg = 0
+    }
+
+    raw_model := opts.args[1]
+    model_path := models.resolve_model_path(&raw_model, &opts.models_dir_arg)
+    if !models.path_exists(model_path + "") {
+        mdir := models.default_models_dir(&opts.models_dir_arg)
+        eprintln("load error: model not found: " + raw_model)
+        eprintln("Checked path '" + raw_model + "' and model cache '" + mdir + "'.")
+        eprintln("Run 'xullm models list' to see cached models or pass a full path to a .gguf / .safetensors / HF directory.")
+        << 1
+    }
+    model_id := raw_model + ""
+    use_p4 := mode != "verify-f32act" && mode != "bench-f32act"
+    t_load := time.now()
+    $model := loader.load_model(model_path, opts.ctx_limit, use_p4) >>> (err) {
+        eprintln("load error: " + err.msg())
+        << 1
+    }
+    if opts.threads_arg > 1 {
+        model.pool = sync_pool.new_thread_pool(opts.threads_arg)
+        model.n_threads = model.pool.num_threads()
+    }
+    auto_q8k := opts.threads_arg > 1 && mode != "verify" && mode != "verify-f32act" && mode != "bench-f32act" && mcore.model_has_kquant(&model)
+    model.use_q8k_act = (!opts.force_f32_act) && (opts.use_q8k_act || auto_q8k)
+    if opts.mmproj_arg.len > 0 {
+        ve := vision.load_mmproj(opts.mmproj_arg, model.cfg.dim) >>> (err) {
+            eprintln("mmproj error: " + err.msg())
+            << 1
+        }
+        model.vision = ~ve
+    }
+    if opts.lora_arg.len > 0 {
+        _ := loader.load_lora_adapter($&model, opts.lora_arg, opts.lora_scale) >>> (err) {
+            eprintln("lora error: " + err.msg())
+            << 1
+        }
+    }
+    if opts.rope_type_arg == "norm" {
+        model.cfg.rope_interleaved = true
+    } else if opts.rope_type_arg == "neox" {
+        model.cfg.rope_interleaved = false
+    }
+    load_ns := time.since(t_load)
+
+    $kv_slots := mcore.MAX_BATCH_SLOTS
+    if mode == "serve" {
+        kv_slots = opts.max_slots_arg
+    } else if mode == "run" || mode == "chat" || mode == "generate" || mode == "train-lora" || mode == "train-dpo" || mode == "train-grpo" || mode == "train-rlvr" || mode == "train-distill" || mode == "perplexity" || mode == "inspect" || mode == "merge-lora" || ((mode == "bench" || mode == "bench-f32act") && opts.args.len > 3 && opts.args[3] == "single") {
+        kv_slots = 1
+    }
+    $batch_cap := mcore.PREFILL_CHUNK
+    if kv_slots > batch_cap { batch_cap = kv_slots }
+    $metal_batch_cap := batch_cap
+    if opts.gpu_layers_arg != 0 && metal_batch_cap < 256 { metal_batch_cap = 256 }
+    $logit_rows := kv_slots
+    if mode == "generate" && opts.draft_arg.len > 0 {
+        $v_rows := opts.draft_k + 1
+        if v_rows < 2 { v_rows = 2 }
+        if v_rows > mcore.PREFILL_CHUNK { v_rows = mcore.PREFILL_CHUNK }
+        if v_rows > logit_rows { logit_rows = v_rows }
+    }
+    $auto_budget_mib := 6144
+    if mode == "generate" && opts.draft_arg.len > 0 { auto_budget_mib = 5120 }
+    if mode == "run" || mode == "chat" || mode == "verify" || mode == "verify-f32act" || mode == "bench" || mode == "bench-f32act" || mode == "generate" || mode == "perplexity" || mode == "serve" {
+        use_kv_f16 := opts.kv_dtype.element_bytes() == 2 && opts.kv_dtype.encode_bits(f32(1.0)) == 0x3c00
+        loader.init_model_metal($&model, opts.gpu_layers_arg, kv_slots, metal_batch_cap, use_kv_f16, opts.mem_budget_arg, auto_budget_mib, opts.stream_resident_arg, logit_rows, opts.moe_cache_slots_arg, false)
+        if opts.gpu_pack_arg && opts.mem_budget_arg == 0 && model.metal.active {
+            $pk_rc := model.metal.pack_gpu_weights() >>> (err) {
+                eprintln("gpu_metal: pack_gpu_weights failed (" + err.msg() + ")")
+                << 0
+            }
+            _ := pk_rc
+        }
+    }
+    full_gpu_kv := model.metal.active && model.metal.n_gpu_layers == model.cfg.n_layers && model.metal.has_lm_head && (mode == "run" || mode == "chat" || mode == "generate" || ((mode == "bench" || mode == "bench-f32act") && opts.args.len > 3 && opts.args[3] == "single"))
+    skip_cpu_scratch := full_gpu_kv && opts.image_args.len == 0
+    if !skip_cpu_scratch {
+        mcore.init_model_mt_scratch($&model, batch_cap)
+    }
+    $dummy_kv_cfg := mcore.minimal_dummy_kv_cfg()
+    $kv := mcore.new_paged_kv_cache(&dummy_kv_cfg, 1, opts.kv_dtype) >>> (err) {
+        eprintln("kv error: " + err.msg())
+        mcore.close_model_pool($&model)
+        << 1
+    }
+    if !full_gpu_kv {
+        kv = mcore.new_paged_kv_cache(&model.cfg, kv_slots, opts.kv_dtype) >>> (err) {
+            eprintln("kv error: " + err.msg())
+            mcore.close_model_pool($&model)
+            << 1
+        }
+    }
+    $row_cache := new_row_cache(batch_cap)
+    $cpu_logit_rows := 1
+    if kv_slots > 1 { cpu_logit_rows = kv_slots }
+    $sc := mcore.new_infer_scratch(&model.cfg, batch_cap, cpu_logit_rows, skip_cpu_scratch, !model.metal.has_embed)
+
+    $prompts := [][]int{}
+    prompts.push([1, 7, 42])
+    prompts.push([3, 19])
+    prompts.push([5, 11, 23, 37])
+    prompts.push([9])
+    gens := [3, 5, 2, 3]
+
+    if mode == "verify" || mode == "verify-f32act" {
+        << cmd_verify($&model, $&kv, $&row_cache, $&sc, &opts, &mode, &prompts, &gens)
+    }
+    if mode == "bench" || mode == "bench-f32act" {
+        << cmd_bench($&model, $&kv, $&row_cache, $&sc, &opts, &mode, load_ns, &prompts, &gens)
+    }
+    if mode == "inspect" {
+        if opts.json_out { << engine.run_inspect_json(&model, &model_id, load_ns) }
+        << engine.run_inspect(&model, &model_id, load_ns)
+    }
+    if mode == "run" {
+        << cmd_run_or_chat($&model, &model_id, $&kv, $&row_cache, $&sc, &opts, false)
+    }
+    if mode == "chat" {
+        << cmd_run_or_chat($&model, &model_id, $&kv, $&row_cache, $&sc, &opts, true)
+    }
+    if mode == "merge-lora" {
+        << cmd_merge_lora($&model, &model_id, &opts)
+    }
+    if mode == "train-grpo" || mode == "train-rlvr" || mode == "train-distill" || mode == "train-dpo" || mode == "train-lora" {
+        << cmd_train($&model, $&kv, $&sc, &opts, &mode, load_ns, use_p4)
+    }
+    if mode == "perplexity" {
+        << cmd_perplexity($&model, $&kv, $&sc, &opts, load_ns)
+    }
+    if mode == "generate" {
+        << cmd_generate($&model, $&kv, $&row_cache, $&sc, &opts, load_ns, use_p4)
+    }
+    if mode == "serve" {
+        << cmd_serve($&model, &model_id, $&kv, $&row_cache, $&sc, &opts)
+    }
+
+    eprintln("xullm: unknown command '" + mode + "'")
+    eprintln("Run 'xullm help' to see available commands.")
+    << 1
+}

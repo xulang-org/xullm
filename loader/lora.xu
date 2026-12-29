@@ -1,0 +1,298 @@
+@loader
+
+#common
+#encoding/json
+#errors
+#mcore
+#os
+
+fn parse_lora_layer_idx(key &string, prefix &string) int {
+    pos := common.find_substr(key, prefix)
+    if pos < 0 { << -1 }
+    $i := pos + prefix.len
+    if i >= key.len { << -1 }
+    $val := 0
+    $digits := 0
+    while i < key.len {
+        ch := (*key)[i]
+        if ch < 48 || ch > 57 { <- }
+        val = val * 10 + (ch - 48)
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { << -1 }
+    << val
+}
+
+fn parse_lora_key(key &string, n_layers int, slot_out $&int, layer_out $&int, side_out $&int) bool {
+    $side := -1
+    if common.find_substr(key, &"lora_A") >= 0 || common.find_substr(key, &"lora_a") >= 0 {
+        side = 0
+    } else if common.find_substr(key, &"lora_B") >= 0 || common.find_substr(key, &"lora_b") >= 0 {
+        side = 1
+    } else {
+        << false
+    }
+    $slot := -1
+    $layer := 0
+    if common.find_substr(key, &"lm_head") >= 0 || common.find_substr(key, &"output.lora") >= 0 {
+        slot = 7
+    } else {
+        layer = parse_lora_layer_idx(key, &"layers.")
+        if layer < 0 { layer = parse_lora_layer_idx(key, &"blk.") }
+        if layer < 0 || layer >= n_layers { << false }
+        if common.find_substr(key, &"q_proj") >= 0 || common.find_substr(key, &"attn_q.") >= 0 { slot = 0 }
+        else if common.find_substr(key, &"k_proj") >= 0 || common.find_substr(key, &"attn_k.") >= 0 { slot = 1 }
+        else if common.find_substr(key, &"v_proj") >= 0 || common.find_substr(key, &"attn_v.") >= 0 { slot = 2 }
+        else if common.find_substr(key, &"o_proj") >= 0 || common.find_substr(key, &"attn_output") >= 0 || common.find_substr(key, &"attn_o.") >= 0 { slot = 3 }
+        else if common.find_substr(key, &"gate_proj") >= 0 || common.find_substr(key, &"ffn_gate") >= 0 { slot = 4 }
+        else if common.find_substr(key, &"up_proj") >= 0 || common.find_substr(key, &"ffn_up") >= 0 { slot = 5 }
+        else if common.find_substr(key, &"down_proj") >= 0 || common.find_substr(key, &"ffn_down") >= 0 { slot = 6 }
+    }
+    if slot < 0 { << false }
+    *slot_out = slot
+    *layer_out = layer
+    *side_out = side
+    << true
+}
+
+
+pub fn load_lora_adapter(m $&mcore.Model, path string, override_scale f64) int {
+    $sf_path := path + ""
+    $cfg_alpha := 0.0
+    $cfg_r := 0
+    if os.is_dir(path + "") {
+        sf_path = path + "/adapter_model.safetensors"
+        cfg_raw := common.try_read_file(path + "/adapter_config.json")
+        if cfg_raw.len > 0 {
+            cdoc := json.parse(&cfg_raw) >>>
+            if cdoc.ok() && cdoc.is_dict(cdoc.root()) {
+                croot := cdoc.root()
+                cfg_r = common.doc_int_or(&cdoc, croot, "r", 0)
+                cfg_alpha = common.doc_f64_or(&cdoc, croot, "lora_alpha", 0.0)
+            }
+        }
+    }
+    data := os.read(sf_path + "") >>>
+    if data.len < 8 { >> errors.new("truncated lora safetensors file") }
+    hlen := common.read_u64_le(&data, 0)
+    if hlen <= 0 || hlen > data.len - 8 { >> errors.new("invalid lora safetensors header length") }
+    base := 8 + hlen
+    hstr := data[8:base]
+    doc := json.parse(&hstr) >>>
+    root := doc.root()
+    if !doc.is_dict(root) { >> errors.new("invalid lora safetensors header json") }
+    if cfg_alpha <= 0.0 && doc.has(root, "__metadata__") {
+        meta := doc.get(root, "__metadata__")
+        if meta >= 0 && doc.is_dict(meta) {
+            rs := common.doc_str_or(&doc, meta, "r", "")
+            if rs.len > 0 { cfg_r = common.try_parse_int_or(&rs, 0) }
+            alpha_s := common.doc_str_or(&doc, meta, "lora_alpha", "")
+            if alpha_s.len > 0 { cfg_alpha = common.try_parse_f64_or(&alpha_s, 0.0) }
+        }
+    }
+
+    nl := m.cfg.n_layers
+    $stride := nl
+    if stride < 1 { stride = 1 }
+    $a_names := []string{}
+    $b_names := []string{}
+    for _ in 0:(8 * stride) {
+        a_names.push("")
+        b_names.push("")
+    }
+    keys := doc.dict_keys(root)
+    for ki in 0:keys.len {
+        k := keys[ki]
+        if k == "__metadata__" { -> }
+        $slot := -1
+        $layer := 0
+        $side := -1
+        if !parse_lora_key(&k, nl, $&slot, $&layer, $&side) { -> }
+        idx := slot * stride + layer
+        if side == 0 {
+            a_names[idx] = k + ""
+        } else {
+            b_names[idx] = k + ""
+        }
+    }
+
+    dim := m.cfg.dim
+    hidden := m.cfg.hidden_dim
+    kv_dim := m.cfg.kv_dim
+    $wo_cols := dim
+    if m.is_mla { wo_cols = m.cfg.n_heads * m.cfg.v_head_dim }
+    vocab := m.cfg.vocab_size
+    $loaded := 0
+    for slot in 0:8 {
+        $lmax := nl
+        if slot == 7 { lmax = 1 }
+        for l in 0:lmax {
+            idx := slot * stride + l
+            ak := &a_names[idx]
+            bk := &b_names[idx]
+            if ak.len == 0 && bk.len == 0 { -> }
+            if ak.len == 0 || bk.len == 0 {
+                >> errors.new("unpaired lora_A/lora_B tensor in adapter")
+            }
+            $out_dim := dim
+            $in_dim := dim
+            if slot == 1 || slot == 2 {
+                out_dim = kv_dim
+                in_dim = dim
+            } else if slot == 3 {
+                out_dim = dim
+                in_dim = wo_cols
+            } else if slot == 4 || slot == 5 {
+                out_dim = hidden
+                in_dim = dim
+            } else if slot == 6 {
+                out_dim = dim
+                in_dim = hidden
+            } else if slot == 7 {
+                out_dim = vocab
+                in_dim = dim
+            }
+            $rank := cfg_r
+            a_vals := read_safetensor_2d(&data, base, &doc, root, ak, out_dim, in_dim, true, $&rank) >>>
+            b_vals := read_safetensor_2d(&data, base, &doc, root, bk, out_dim, in_dim, false, $&rank) >>>
+            $eff_scale := 1.0
+            if override_scale > 0.0 {
+                eff_scale = override_scale
+            } else if cfg_alpha > 0.0 && rank > 0 {
+                eff_scale = cfg_alpha / f64(rank)
+            }
+            pair := mcore.LoraPair{rank: rank, scale: f32(eff_scale), a: ~a_vals, b: ~b_vals}
+            if slot == 0 { m.lora.q[l] = ~pair }
+            else if slot == 1 { m.lora.k[l] = ~pair }
+            else if slot == 2 { m.lora.v[l] = ~pair }
+            else if slot == 3 { m.lora.o[l] = ~pair }
+            else if slot == 4 { m.lora.w1[l] = ~pair }
+            else if slot == 5 { m.lora.w3[l] = ~pair }
+            else if slot == 6 { m.lora.w2[l] = ~pair }
+            else if slot == 7 { m.lora.lm_head = ~pair }
+            loaded += 1
+        }
+    }
+    if loaded == 0 { >> errors.new("no matching lora weights found in " + sf_path) }
+    m.lora.active = true
+    << loaded
+}
+
+
+fn merge_lora_pair_into_buf(out_bytes $&[]int, base_off int, doc &json.Doc, root int,
+                            names &[]string, pair &mcore.LoraPair, out_dim int, in_dim int) int {
+    if pair.rank <= 0 || pair.a.len == 0 || pair.b.len == 0 { << 0 }
+    $key := ""
+    for ni in 0:names.len {
+        if doc.has(root, names[ni] + "") {
+            key = names[ni] + ""
+            <-
+        }
+    }
+    if key.len == 0 { << 0 }
+    entry := doc.get(root, key + "")
+    dtype_s := common.doc_str_node_or(doc, common.doc_get_or(doc, entry, "dtype", -1), "")
+    if dtype_s != "F32" { >> errors.new("merge-lora currently requires F32 base tensor for " + key) }
+    offs := common.doc_get_or(doc, entry, "data_offsets", -1)
+    if offs < 0 || !doc.is_list(offs) || doc.count(offs) != 2 {
+        >> errors.new("invalid data_offsets for " + key)
+    }
+    start := doc.as_int(doc.at(offs, 0) >>>) >>>
+    stop := doc.as_int(doc.at(offs, 1) >>>) >>>
+    expected_bytes := out_dim * in_dim * 4
+    if stop - start != expected_bytes || base_off + stop > out_bytes.len {
+        >> errors.new("merge-lora tensor size mismatch for " + key)
+    }
+    rank := pair.rank
+    scale := f64(pair.scale)
+    for r in 0:out_dim {
+        b_row := r * rank
+        row_off := base_off + start + r * in_dim * 4
+        for c in 0:in_dim {
+            $acc := 0.0
+            for k in 0:rank {
+                acc += f64(pair.b[b_row + k]) * f64(pair.a[k * in_dim + c])
+            }
+            boff := row_off + c * 4
+            b0 := out_bytes[boff] & 255
+            b1 := out_bytes[boff + 1] & 255
+            b2 := out_bytes[boff + 2] & 255
+            b3 := out_bytes[boff + 3] & 255
+            old_bits := b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+            nv := f32(f64(common.from_bits(old_bits)) + scale * acc)
+            nb := common.bits(nv)
+            out_bytes[boff] = nb & 255
+            out_bytes[boff + 1] = (nb >> 8) & 255
+            out_bytes[boff + 2] = (nb >> 16) & 255
+            out_bytes[boff + 3] = (nb >> 24) & 255
+        }
+    }
+    << 1
+}
+
+pub fn run_merge_lora(m &mcore.Model, base_path &string, out_path &string) int {
+    if !m.lora.active { >> errors.new("merge-lora requires a loaded LoRA adapter") }
+    raw := os.read((*base_path) + "") >>>
+    if raw.len < 8 { >> errors.new("merge-lora expects single-file F32 SafeTensors base model") }
+    hlen := common.read_u64_le(&raw, 0)
+    if hlen <= 0 || hlen > raw.len - 8 { >> errors.new("invalid safetensors header for merge-lora") }
+    base_off := 8 + hlen
+    hstr := raw[8:base_off]
+    doc := json.parse(&hstr) >>>
+    root := doc.root()
+    if !doc.is_dict(root) { >> errors.new("invalid safetensors header json") }
+
+    $out_bytes := []int{}
+    out_bytes.reserve(raw.len)
+    for i in 0:raw.len { out_bytes.push(raw[i] & 255) }
+
+    $merged := 0
+    dim := m.cfg.dim
+    hidden := m.cfg.hidden_dim
+    kv_dim := m.cfg.kv_dim
+    vocab := m.cfg.vocab_size
+    for l in 0:m.cfg.n_layers {
+        p1 := "layers." + str(l) + "."
+        p2 := "model.layers." + str(l) + "."
+        $nq := []string{}
+        nq.push(p1 + "self_attn.q_proj.weight")
+        nq.push(p2 + "self_attn.q_proj.weight")
+        merged += merge_lora_pair_into_buf($&out_bytes, base_off, &doc, root, &nq, &m.lora.q[l], dim, dim) >>>
+        $nk := []string{}
+        nk.push(p1 + "self_attn.k_proj.weight")
+        nk.push(p2 + "self_attn.k_proj.weight")
+        merged += merge_lora_pair_into_buf($&out_bytes, base_off, &doc, root, &nk, &m.lora.k[l], kv_dim, dim) >>>
+        $nv := []string{}
+        nv.push(p1 + "self_attn.v_proj.weight")
+        nv.push(p2 + "self_attn.v_proj.weight")
+        merged += merge_lora_pair_into_buf($&out_bytes, base_off, &doc, root, &nv, &m.lora.v[l], kv_dim, dim) >>>
+        $no := []string{}
+        no.push(p1 + "self_attn.o_proj.weight")
+        no.push(p2 + "self_attn.o_proj.weight")
+        merged += merge_lora_pair_into_buf($&out_bytes, base_off, &doc, root, &no, &m.lora.o[l], dim, dim) >>>
+        $nw1 := []string{}
+        nw1.push(p1 + "mlp.gate_proj.weight")
+        nw1.push(p2 + "mlp.gate_proj.weight")
+        merged += merge_lora_pair_into_buf($&out_bytes, base_off, &doc, root, &nw1, &m.lora.w1[l], hidden, dim) >>>
+        $nw3 := []string{}
+        nw3.push(p1 + "mlp.up_proj.weight")
+        nw3.push(p2 + "mlp.up_proj.weight")
+        merged += merge_lora_pair_into_buf($&out_bytes, base_off, &doc, root, &nw3, &m.lora.w3[l], hidden, dim) >>>
+        $nw2 := []string{}
+        nw2.push(p1 + "mlp.down_proj.weight")
+        nw2.push(p2 + "mlp.down_proj.weight")
+        merged += merge_lora_pair_into_buf($&out_bytes, base_off, &doc, root, &nw2, &m.lora.w2[l], dim, hidden) >>>
+    }
+    $nlm := []string{}
+    nlm.push("lm_head.weight")
+    nlm.push("model.lm_head.weight")
+    merged += merge_lora_pair_into_buf($&out_bytes, base_off, &doc, root, &nlm, &m.lora.lm_head, vocab, dim) >>>
+    if merged == 0 { >> errors.new("merge-lora matched 0 base F32 tensors") }
+
+    out_str := string_from_bytes(out_bytes)
+    _ := os.write((*out_path) + "", out_str) >>>
+    println("merged_tensors:" + str(merged))
+    println("saved_merged:" + (*out_path))
+    << 0
+}

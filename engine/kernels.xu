@@ -1,0 +1,763 @@
+@engine
+
+#common
+#errors
+#ffi
+#math
+#mcore
+#mt
+#os
+#sync/pool as sync_pool
+#tensor
+
+pub fn gguf_dense_dtype(gtype int) tensor.DType {
+    if gtype == common.GGML_TYPE_F32 { << tensor.dtype_f32() }
+    if gtype == common.GGML_TYPE_F16 { << tensor.dtype_f16() }
+    if gtype == common.GGML_TYPE_BF16 { << tensor.dtype_bf16() }
+    if gtype == common.GGML_TYPE_F8_E4M3 { << tensor.dtype_fp8_e4m3fn() }
+    >> errors.new("unsupported ggml dense type: " + str(gtype))
+}
+
+pub fn gguf_tensor_start(data_base int, info &mcore.GgufTensorInfo) int {
+    if data_base < 0 || info.offset < 0 || info.offset > 9223372036854775807 - data_base {
+        >> errors.new("gguf tensor offset out of range: " + info.name)
+    }
+    << data_base + info.offset
+}
+
+pub fn gguf_read_slice_or_file(f &os.File, gm &mcore.GgufMap, start int, length int) string {
+    if !ffi.is_null(gm.ptr) {
+        if start < 0 || start > gm.len || length < 0 || length > gm.len - start {
+            >> errors.new("mapped gguf slice out of range")
+        }
+        if length == 0 { << "" }
+        unsafe { << ffi.string_n(ffi.offset(gm.ptr, start), length) }
+    }
+    _ := f.seek(start, os.SEEK_SET) >>>
+    << common.read_exact(f, length) >>>
+}
+
+pub fn gguf_stream_q4_0_p4k4_at(f &os.File, gm &mcore.GgufMap, start int, tname &string, gtype int, n_elems int,
+                            rows int, cols int, slice_elems int,
+                            qs_p $&[]u8, ws_p $&[]u16, gb_cur $&int) int {
+    if n_elems != slice_elems || rows % 4 != 0 || cols % 32 != 0 {
+        >> errors.new("gguf q4_0 p4k4 tensor shape mismatch for " + (*tname))
+    }
+    if gtype != common.GGML_TYPE_Q4_0 {
+        >> errors.new("expected Q4_0 gguf tensor for " + (*tname))
+    }
+    p4_blk_off := *gb_cur
+    nb := cols / 32
+    row_bytes := nb * 18
+    if !ffi.is_null(gm.ptr) {
+        total_bytes := common.checked_size_product(rows, row_bytes) >>>
+        if start < 0 || start > gm.len || total_bytes > gm.len - start {
+            >> errors.new("mapped gguf q4_0 p4k4 matrix out of range for " + (*tname))
+        }
+        cg_cnt := rows / 4
+        gb_start := *gb_cur
+        unsafe {
+            base_ptr := ffi.offset(gm.ptr, start)
+            for cg in 0:cg_cnt {
+                base0 := cg * 4 * row_bytes
+                g_off := gb_start + cg * nb
+                for b in 0:nb {
+                    gb := g_off + b
+                    b_off := b * 18
+                    s_base := gb * 4
+                    for r4 in 0:4 {
+                        p := base0 + r4 * row_bytes + b_off
+                        ws_p[s_base + r4] = ffi.read_u16(base_ptr, p)
+                    }
+                    q_gb := gb * 64
+                    for r4 in 0:4 {
+                        p := base0 + r4 * row_bytes + b_off + 2
+                        q_dst := q_gb + r4 * 4
+                        for j in 0:16 {
+                            qs_p[q_dst + (j >> 2) * 16 + (j & 3)] = u8(int(ffi.read_u8(base_ptr, p + j)) ^ 136)
+                        }
+                    }
+                }
+            }
+        }
+        *gb_cur = gb_start + cg_cnt * nb
+        << p4_blk_off
+    }
+    _ := f.seek(start, os.SEEK_SET) >>>
+    $rem := rows
+    while rem > 0 {
+        $cr := rem
+        if cr > 1024 { cr = 1024 }
+        chunk := common.read_exact(f, cr * row_bytes) >>>
+        cg_cnt := cr / 4
+        gb_start := *gb_cur
+        for cg in 0:cg_cnt {
+            base0 := cg * 4 * row_bytes
+            g_off := gb_start + cg * nb
+            for b in 0:nb {
+                gb := g_off + b
+                b_off := b * 18
+                s_base := gb * 4
+                for r4 in 0:4 {
+                    p := base0 + r4 * row_bytes + b_off
+                    ws_p[s_base + r4] = u16(chunk[p] | (chunk[p + 1] << 8))
+                }
+                // Interleave four bytes from each row and store the nibbles in two’s complement.
+                q_gb := gb * 64
+                for r4 in 0:4 {
+                    p := base0 + r4 * row_bytes + b_off + 2
+                    q_dst := q_gb + r4 * 4
+                    for j in 0:16 {
+                        qs_p[q_dst + (j >> 2) * 16 + (j & 3)] = u8(chunk[p + j] ^ 136)
+                    }
+                }
+            }
+        }
+        *gb_cur = gb_start + cg_cnt * nb
+        rem -= cr
+    }
+    << p4_blk_off
+}
+
+pub fn gguf_stream_q4_0_p4k4(f &os.File, gm &mcore.GgufMap, data_base int, info &mcore.GgufTensorInfo, rows int, cols int,
+                       qs_p $&[]u8, ws_p $&[]u16, gb_cur $&int) int {
+    << gguf_stream_q4_0_p4k4_at(f, gm, data_base + info.offset, &info.name, info.gtype, info.n_elems, rows, cols, rows * cols, qs_p, ws_p, gb_cur) >>>
+}
+
+pub fn gguf_stream_q8_0_p4k4_at(f &os.File, gm &mcore.GgufMap, start int, tname &string, gtype int, n_elems int,
+                            rows int, cols int, slice_elems int,
+                            qs_p $&[]i8, ws_p $&[]u16, gb_cur $&int) int {
+    if n_elems != slice_elems || rows % 4 != 0 || cols % 32 != 0 {
+        >> errors.new("gguf q8_0 p4k4 tensor shape mismatch for " + (*tname))
+    }
+    if gtype != common.GGML_TYPE_Q8_0 {
+        >> errors.new("expected Q8_0 gguf tensor for " + (*tname))
+    }
+    p4_blk_off := *gb_cur
+    nb := cols / 32
+    row_bytes := nb * 34
+    if !ffi.is_null(gm.ptr) {
+        total_bytes := common.checked_size_product(rows, row_bytes) >>>
+        if start < 0 || start > gm.len || total_bytes > gm.len - start {
+            >> errors.new("mapped gguf q8_0 p4k4 matrix out of range for " + (*tname))
+        }
+        cg_cnt := rows / 4
+        gb_start := *gb_cur
+        unsafe {
+            base_ptr := ffi.offset(gm.ptr, start)
+            for cg in 0:cg_cnt {
+                base0 := cg * 4 * row_bytes
+                g_off := gb_start + cg * nb
+                for b in 0:nb {
+                    gb := g_off + b
+                    b_off := b * 34
+                    s_base := gb * 4
+                    for r4 in 0:4 {
+                        p := base0 + r4 * row_bytes + b_off
+                        ws_p[s_base + r4] = ffi.read_u16(base_ptr, p)
+                    }
+                    q_gb := gb * 128
+                    for r4 in 0:4 {
+                        p := base0 + r4 * row_bytes + b_off + 2
+                        q_dst := q_gb + r4 * 4
+                        for j in 0:32 {
+                            qs_p[q_dst + (j >> 2) * 16 + (j & 3)] = ffi.read_i8(base_ptr, p + j)
+                        }
+                    }
+                }
+            }
+        }
+        *gb_cur = gb_start + cg_cnt * nb
+        << p4_blk_off
+    }
+    _ := f.seek(start, os.SEEK_SET) >>>
+    $rem := rows
+    while rem > 0 {
+        $cr := rem
+        if cr > 1024 { cr = 1024 }
+        chunk := common.read_exact(f, cr * row_bytes) >>>
+        cg_cnt := cr / 4
+        gb_start := *gb_cur
+        for cg in 0:cg_cnt {
+            base0 := cg * 4 * row_bytes
+            g_off := gb_start + cg * nb
+            for b in 0:nb {
+                gb := g_off + b
+                b_off := b * 34
+                s_base := gb * 4
+                for r4 in 0:4 {
+                    p := base0 + r4 * row_bytes + b_off
+                    ws_p[s_base + r4] = u16(chunk[p] | (chunk[p + 1] << 8))
+                }
+                q_gb := gb * 128
+                for r4 in 0:4 {
+                    p := base0 + r4 * row_bytes + b_off + 2
+                    q_dst := q_gb + r4 * 4
+                    for j in 0:32 {
+                        qs_p[q_dst + (j >> 2) * 16 + (j & 3)] = i8(chunk[p + j])
+                    }
+                }
+            }
+        }
+        *gb_cur = gb_start + cg_cnt * nb
+        rem -= cr
+    }
+    << p4_blk_off
+}
+
+pub fn gguf_stream_q8_0_p4k4(f &os.File, gm &mcore.GgufMap, data_base int, info &mcore.GgufTensorInfo, rows int, cols int,
+                       qs_p $&[]i8, ws_p $&[]u16, gb_cur $&int) int {
+    << gguf_stream_q8_0_p4k4_at(f, gm, data_base + info.offset, &info.name, info.gtype, info.n_elems, rows, cols, rows * cols, qs_p, ws_p, gb_cur) >>>
+}
+
+pub fn rmsnorm_add_fused(n int, x &[]f32, skip &[]f32, weight &[]f32, out $&[]f32, eps f64) {
+    if n > mcore.RMS_CAP {
+        $sum := f32(0)
+        for i in 0:n {
+            v := x[i] + skip[i]
+            out[i] = v
+            sum += v * v
+        }
+        inv := f32(1.0 / math.sqrt(f64(sum) / f64(n) + eps))
+        for k in 0:n {
+            out[k] = (out[k] * inv) * weight[k]
+        }
+        <<
+    }
+    $sum := f32(0)
+    $tmp := [2048]f32{}
+    for i in 0:n { tmp[i] = x[i] + skip[i] }
+    for j in 0:n { sum += tmp[j] * tmp[j] }
+    inv := f32(1.0 / math.sqrt(f64(sum) / f64(n) + eps))
+    for k in 0:n { out[k] = (tmp[k] * inv) * weight[k] }
+}
+
+pub fn rmsnorm_batch(n int, m_cnt int, x &[]f32, weight &[]f32, out $&[]f32, eps f64) {
+    for t in 0:m_cnt {
+        base := t * n
+        $sum := f32(0)
+        for j in 0:n {
+            v := x[base + j]
+            sum += v * v
+        }
+        inv := f32(1.0 / math.sqrt(f64(sum) / f64(n) + eps))
+        for k in 0:n {
+            out[base + k] = (x[base + k] * inv) * weight[k]
+        }
+    }
+}
+
+pub fn matvec(out $&[]f32, x &[]f32, weights &[]f32, w_off int, rows int, cols int) {
+    for r in 0:rows {
+        row_off := w_off + r * cols
+        $acc := f32(0)
+        for c in 0:cols {
+            acc += weights[row_off + c] * x[c]
+        }
+        out[r] = acc
+    }
+}
+
+pub fn matmat_f32(out $&[]f32, x &[]f32, weights &[]f32, w_off int, m_cnt int, rows int, cols int) {
+    for m in 0:m_cnt {
+        x_off := m * cols
+        out_off := m * rows
+        for r in 0:rows {
+            row_off := w_off + r * cols
+            $acc := f32(0)
+            for c in 0:cols {
+                acc += weights[row_off + c] * x[x_off + c]
+            }
+            out[out_off + r] = acc
+        }
+    }
+}
+
+pub fn matvec_q4_0(out $&[]f32, x &[]f32, qs &[]u8, scales &[]f32, blk_off int, rows int, cols int) {
+    n_blocks := cols / 32
+    for r in 0:rows {
+        s_off := blk_off + r * n_blocks
+        q_off := s_off * 16
+        $acc := f32(0)
+        for b in 0:n_blocks {
+            $bsum := f32(0)
+            q_base := q_off + b * 16
+            x_base := b * 32
+            for j in 0:16 {
+                bv := int(qs[q_base + j])
+                q0 := (bv & 15) - 8
+                q1 := (bv >> 4) - 8
+                bsum += f32(q0) * x[x_base + j] + f32(q1) * x[x_base + 16 + j]
+            }
+            acc += bsum * scales[s_off + b]
+        }
+        out[r] = acc
+    }
+}
+
+pub fn matmat_q4_0(out $&[]f32, x &[]f32, qs &[]u8, scales &[]f32, blk_off int, m_cnt int, rows int, cols int) {
+    n_blocks := cols / 32
+    for m in 0:m_cnt {
+        xm_off := m * cols
+        out_off := m * rows
+        for r in 0:rows {
+            s_off := blk_off + r * n_blocks
+            q_off := s_off * 16
+            $acc := f32(0)
+            for b in 0:n_blocks {
+                $bsum := f32(0)
+                q_base := q_off + b * 16
+                x_base := xm_off + b * 32
+                for j in 0:16 {
+                    bv := int(qs[q_base + j])
+                    q0 := (bv & 15) - 8
+                    q1 := (bv >> 4) - 8
+                    bsum += f32(q0) * x[x_base + j] + f32(q1) * x[x_base + 16 + j]
+                }
+                acc += bsum * scales[s_off + b]
+            }
+            out[out_off + r] = acc
+        }
+    }
+}
+
+pub fn quantize_q8_0(x &[]f32, xq $&[]i8, x_scales $&[]f32, n int) {
+    nb := n / 32
+    for b in 0:nb {
+        base := b * 32
+        $amax := 0.0
+        for i in 0:32 {
+            $v := f64(x[base + i])
+            if v < 0.0 { v = -v }
+            if v > amax { amax = v }
+        }
+        scale := f32(amax / 127.0)
+        x_scales[b] = scale
+        $inv := 0.0
+        if f64(scale) != 0.0 { inv = 1.0 / f64(scale) }
+        for i in 0:32 {
+            vf := f64(x[base + i]) * inv
+            $q := 0
+            if vf >= 0.0 { q = int(vf + 0.5) } else { q = -int(0.5 - vf) }
+            if q > 127 { q = 127 }
+            if q < -127 { q = -127 }
+            xq[base + i] = i8(q)
+        }
+    }
+}
+
+pub fn matvec_q4_0_q8_0(out $&[]f32, qs &[]u8, w_scales &[]f32, xq &[]i8, x_scales &[]f32,
+                    blk_off int, rows int, cols int) {
+    n_blocks := cols / 32
+    for r in 0:rows {
+        s_off := blk_off + r * n_blocks
+        q_off := s_off * 16
+        $acc := f32(0)
+        for b in 0:n_blocks {
+            $isum := 0
+            q_base := q_off + b * 16
+            x_base := b * 32
+            for j in 0:16 {
+                bv := int(qs[q_base + j])
+                q0 := (bv & 15) - 8
+                q1 := (bv >> 4) - 8
+                isum += q0 * int(xq[x_base + j]) + q1 * int(xq[x_base + 16 + j])
+            }
+            acc += f32(isum) * (w_scales[s_off + b] * x_scales[b])
+        }
+        out[r] = acc
+    }
+}
+
+pub fn matmat_q4_0_q8_0(out $&[]f32, qs &[]u8, w_scales &[]f32, xq &[]i8, x_scales &[]f32,
+                    blk_off int, m_cnt int, rows int, cols int) {
+    n_blocks := cols / 32
+    for m in 0:m_cnt {
+        xm_s := m * n_blocks
+        xm_q := xm_s * 32
+        out_off := m * rows
+        for r in 0:rows {
+            s_off := blk_off + r * n_blocks
+            q_off := s_off * 16
+            $acc := f32(0)
+            for b in 0:n_blocks {
+                $isum := 0
+                q_base := q_off + b * 16
+                x_base := xm_q + b * 32
+                for j in 0:16 {
+                    bv := int(qs[q_base + j])
+                    q0 := (bv & 15) - 8
+                    q1 := (bv >> 4) - 8
+                    isum += q0 * int(xq[x_base + j]) + q1 * int(xq[x_base + 16 + j])
+                }
+                acc += f32(isum) * (w_scales[s_off + b] * x_scales[xm_s + b])
+            }
+            out[out_off + r] = acc
+        }
+    }
+}
+
+pub fn matvec_q8_0_q8_0(out $&[]f32, w_qs &[]i8, w_scales &[]f32, xq &[]i8, x_scales &[]f32,
+                    blk_off int, rows int, cols int) {
+    n_blocks := cols / 32
+    for r in 0:rows {
+        s_off := blk_off + r * n_blocks
+        q_off := s_off * 32
+        $acc := f32(0)
+        for b in 0:n_blocks {
+            $isum := 0
+            q_base := q_off + b * 32
+            x_base := b * 32
+            for j in 0:32 {
+                isum += int(w_qs[q_base + j]) * int(xq[x_base + j])
+            }
+            acc += f32(isum) * (w_scales[s_off + b] * x_scales[b])
+        }
+        out[r] = acc
+    }
+}
+
+pub fn matvec_q8_0_f32(out $&[]f32, x &[]f32, w_qs &[]i8, w_scales &[]f32, blk_off int, rows int, cols int) {
+    n_blocks := cols / 32
+    for r in 0:rows {
+        s_off := blk_off + r * n_blocks
+        q_off := s_off * 32
+        $acc := f32(0)
+        for b in 0:n_blocks {
+            $bsum := f32(0)
+            q_base := q_off + b * 32
+            x_base := b * 32
+            for j in 0:32 {
+                bsum += f32(int(w_qs[q_base + j])) * x[x_base + j]
+            }
+            acc += bsum * w_scales[s_off + b]
+        }
+        out[r] = acc
+    }
+}
+
+pub fn matmat_q8_0_q8_0(out $&[]f32, w_qs &[]i8, w_scales &[]f32, xq &[]i8, x_scales &[]f32,
+                    blk_off int, m_cnt int, rows int, cols int) {
+    n_blocks := cols / 32
+    for m in 0:m_cnt {
+        xm_s := m * n_blocks
+        xm_q := xm_s * 32
+        out_off := m * rows
+        for r in 0:rows {
+            s_off := blk_off + r * n_blocks
+            q_off := s_off * 32
+            $acc := f32(0)
+            for b in 0:n_blocks {
+                $isum := 0
+                q_base := q_off + b * 32
+                x_base := xm_q + b * 32
+                for j in 0:32 {
+                    isum += int(w_qs[q_base + j]) * int(xq[x_base + j])
+                }
+                acc += f32(isum) * (w_scales[s_off + b] * x_scales[xm_s + b])
+            }
+            out[out_off + r] = acc
+        }
+    }
+}
+
+pub fn matmat_q8_0_f32(out $&[]f32, x &[]f32, w_qs &[]i8, w_scales &[]f32, blk_off int, m_cnt int, rows int, cols int) {
+    n_blocks := cols / 32
+    for m in 0:m_cnt {
+        xm_off := m * cols
+        out_off := m * rows
+        for r in 0:rows {
+            s_off := blk_off + r * n_blocks
+            q_off := s_off * 32
+            $acc := f32(0)
+            for b in 0:n_blocks {
+                $bsum := f32(0)
+                q_base := q_off + b * 32
+                x_base := xm_off + b * 32
+                for j in 0:32 {
+                    bsum += f32(int(w_qs[q_base + j])) * x[x_base + j]
+                }
+                acc += bsum * w_scales[s_off + b]
+            }
+            out[out_off + r] = acc
+        }
+    }
+}
+
+pub fn matvec_q4_0_p4k4_q8_0(out $&[]f32, qs_p &[]u8, ws_p &[]u16, p4_blk_off int,
+                       xq &[]i8, xs &[]f32, rows int, cols int) {
+    rg_cnt := rows / 4
+    nb := cols / 32
+    for rg in 0:rg_cnt {
+        g_off := p4_blk_off + rg * nb
+        out_off := rg * 4
+        for r4 in 0:4 {
+            $acc := f32(0)
+            for b in 0:nb {
+                gb := g_off + b
+                q_base := gb * 64 + r4 * 4
+                x_base := b * 32
+                $isum := 0
+                for j in 0:16 {
+                    bv := int(qs_p[q_base + (j >> 2) * 16 + (j & 3)]) ^ 136
+                    q0 := (bv & 15) - 8
+                    q1 := (bv >> 4) - 8
+                    isum += q0 * int(xq[x_base + j]) + q1 * int(xq[x_base + 16 + j])
+                }
+                acc += f32(isum) * (math.float16_to_f32(int(ws_p[gb * 4 + r4])) * xs[b])
+            }
+            out[out_off + r4] = acc
+        }
+    }
+}
+
+pub fn matvec_q8_0_p4k4_q8_0(out $&[]f32, qs_p &[]i8, ws_p &[]u16, p4_blk_off int,
+                       xq &[]i8, xs &[]f32, rows int, cols int) {
+    rg_cnt := rows / 4
+    nb := cols / 32
+    for rg in 0:rg_cnt {
+        g_off := p4_blk_off + rg * nb
+        out_off := rg * 4
+        for r4 in 0:4 {
+            $acc := f32(0)
+            for b in 0:nb {
+                gb := g_off + b
+                q_base := gb * 128 + r4 * 4
+                x_base := b * 32
+                $isum := 0
+                for j in 0:32 {
+                    isum += int(qs_p[q_base + (j >> 2) * 16 + (j & 3)]) * int(xq[x_base + j])
+                }
+                acc += f32(isum) * (math.float16_to_f32(int(ws_p[gb * 4 + r4])) * xs[b])
+            }
+            out[out_off + r4] = acc
+        }
+    }
+}
+
+pub fn matmat_q8_0_p4k4_q8_0(out $&[]f32, qs_p &[]i8, ws_p &[]u16, p4_blk_off int,
+                       xq &[]i8, xs &[]f32, m_cnt int, rows int, cols int) {
+    rg_cnt := rows / 4
+    nb := cols / 32
+    for m in 0:m_cnt {
+        xm_s := m * nb
+        xm_q := xm_s * 32
+        m_out := m * rows
+        for rg in 0:rg_cnt {
+            g_off := p4_blk_off + rg * nb
+            out_off := m_out + rg * 4
+            for r4 in 0:4 {
+                $acc := f32(0)
+                for b in 0:nb {
+                    gb := g_off + b
+                    q_base := gb * 128 + r4 * 4
+                    x_base := xm_q + b * 32
+                    $isum := 0
+                    for j in 0:32 {
+                        isum += int(qs_p[q_base + (j >> 2) * 16 + (j & 3)]) * int(xq[x_base + j])
+                    }
+                    acc += f32(isum) * (math.float16_to_f32(int(ws_p[gb * 4 + r4])) * xs[xm_s + b])
+                }
+                out[out_off + r4] = acc
+            }
+        }
+    }
+}
+
+pub fn matmat_q4_0_p4k4_q8_0(out $&[]f32, qs_p &[]u8, ws_p &[]u16, p4_blk_off int,
+                       xq &[]i8, xs &[]f32, m_cnt int, rows int, cols int) {
+    rg_cnt := rows / 4
+    nb := cols / 32
+    for m in 0:m_cnt {
+        xm_s := m * nb
+        xm_q := xm_s * 32
+        m_out := m * rows
+        for rg in 0:rg_cnt {
+            g_off := p4_blk_off + rg * nb
+            out_off := m_out + rg * 4
+            for r4 in 0:4 {
+                $acc := f32(0)
+                for b in 0:nb {
+                    gb := g_off + b
+                    q_base := gb * 64 + r4 * 4
+                    x_base := xm_q + b * 32
+                    $isum := 0
+                    for j in 0:16 {
+                        bv := int(qs_p[q_base + (j >> 2) * 16 + (j & 3)]) ^ 136
+                        q0 := (bv & 15) - 8
+                        q1 := (bv >> 4) - 8
+                        isum += q0 * int(xq[x_base + j]) + q1 * int(xq[x_base + 16 + j])
+                    }
+                    acc += f32(isum) * (math.float16_to_f32(int(ws_p[gb * 4 + r4])) * xs[xm_s + b])
+                }
+                out[out_off + r4] = acc
+            }
+        }
+    }
+}
+
+pub fn apply_head_rmsnorm(vec $&[]f32, vec_base int, n_heads int, head_dim int,
+                      weight &[]f32, eps f64) {
+    for h in 0:n_heads {
+        off := vec_base + h * head_dim
+        $sum := f32(0)
+        for j in 0:head_dim {
+            v := vec[off + j]
+            sum += v * v
+        }
+        inv := f32(1.0 / math.sqrt(f64(sum) / f64(head_dim) + eps))
+        for j in 0:head_dim {
+            vec[off + j] = (vec[off + j] * inv) * weight[j]
+        }
+    }
+}
+
+pub fn apply_rope_offset(vec $&[]f32, vec_base int, n_heads int, head_dim int, rope_dim int,
+                     interleaved bool, pos int, rope_theta f64, rope_freq_scale f64,
+                     cos_tbl &[]f32, sin_tbl &[]f32, rope_off int) {
+    half := rope_dim / 2
+    if interleaved {
+        if vec_base == 0 && rope_dim == head_dim && rope_freq_scale == 1.0 {
+            tensor.rope_interleaved_f32(vec, n_heads, head_dim, pos, rope_theta)
+            <<
+        }
+        for h in 0:n_heads {
+            h_off := vec_base + h * head_dim
+            for j in 0:half {
+                c := cos_tbl[rope_off + j]
+                s := sin_tbl[rope_off + j]
+                i0 := h_off + 2 * j
+                v0 := vec[i0]
+                v1 := vec[i0 + 1]
+                vec[i0] = f32(v0 * c - v1 * s)
+                vec[i0 + 1] = f32(v0 * s + v1 * c)
+            }
+        }
+        <<
+    }
+    for h in 0:n_heads {
+        h_off := vec_base + h * head_dim
+        h_off1 := h_off + half
+        for j in 0:half {
+            c := cos_tbl[rope_off + j]
+            s := sin_tbl[rope_off + j]
+            v0 := vec[h_off + j]
+            v1 := vec[h_off1 + j]
+            vec[h_off + j] = f32(v0 * c - v1 * s)
+            vec[h_off1 + j] = f32(v0 * s + v1 * c)
+        }
+    }
+}
+
+pub fn attention_scores_paged(q &[]f32, keys &[]f32, bt &[]int, scores $&[]f32,
+                          q_off int, bt_off int, block_stride int, kv_base int, kv_dim int,
+                          head_dim int, seq_len int) {
+    for t in 0:seq_len {
+        pb := bt[bt_off + (t >> 4)]
+        k_off := pb * block_stride + kv_base + (t & 15) * kv_dim
+        $sum := f32(0)
+        for j in 0:head_dim {
+            sum += q[q_off + j] * keys[k_off + j]
+        }
+        scores[t] = sum
+    }
+}
+
+pub fn softmax_scaled(scores $&[]f32, seq_len int, scale f32) {
+    $max_v := scores[0] * scale
+    scores[0] = max_v
+    for t in 1:seq_len {
+        v := scores[t] * scale
+        scores[t] = v
+        if v > max_v { max_v = v }
+    }
+    $sum_v := 0.0
+    for t in 0:seq_len {
+        ew := f32(math.exp(f64(scores[t] - max_v)))
+        scores[t] = ew
+        sum_v += f64(ew)
+    }
+    inv := f32(1.0 / sum_v)
+    for t in 0:seq_len {
+        scores[t] = scores[t] * inv
+    }
+}
+
+pub fn attn_vsum_paged(out $&[]f32, scores &[]f32, v_blocks &[]f32, bt &[]int,
+                   out_off int, bt_off int, block_stride int, kv_base_off int, kv_dim int,
+                   head_dim int, seq_len int) {
+    for d in 0:head_dim { out[out_off + d] = f32(0) }
+    for t in 0:seq_len {
+        w := scores[t]
+        t_pb := bt[bt_off + (t >> 4)]
+        v_off := t_pb * block_stride + kv_base_off + (t & 15) * kv_dim
+        for d in 0:head_dim {
+            out[out_off + d] += w * v_blocks[v_off + d]
+        }
+    }
+}
+
+pub fn softcap_attn_score(raw f32, inv_sqrt_d f32, cap f64) f64 {
+    s := f64(raw * inv_sqrt_d)
+    if cap > 0.0 {
+        << cap * math.tanh(s / cap)
+    }
+    << s
+}
+
+pub fn apply_ffn_activation_mt(m &mcore.Model, hb $&[]f32, hb2 &[]f32, n int, use_geglu bool) {
+    if !use_geglu && m.n_threads > 1 && n >= 2048 {
+        unsafe {
+            ctx := m.pool.scratch()
+            ffi.write_ptr(ctx, 0, ffi.f32_mut_ptr(hb))
+            ffi.write_ptr(ctx, 8, ffi.f32_ptr(hb2))
+            ffi.write_i64(ctx, 16, n)
+            ffi.write_i64(ctx, 24, 512)
+            atomic_store(ffi.offset(ctx, 448), 0)
+            m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_silu_mul_f32))
+        }
+        <<
+    }
+    apply_ffn_activation(hb, hb2, n, use_geglu)
+}
+
+pub fn apply_ffn_activation(hb $&[]f32, hb2 &[]f32, n int, use_geglu bool) {
+    if use_geglu {
+        $tmp := common.alloc_zeros(n)
+        tensor.geglu_f32($&tmp, hb, hb2, n)
+        for i in 0:n { hb[i] = tmp[i] }
+        <<
+    }
+    for i in 0:n {
+        g := hb[i]
+        silu := f32(f64(g) / (1.0 + math.exp(f64(-g))))
+        hb[i] = silu * hb2[i]
+    }
+}
+
+pub fn apply_head_rmsnorm_unit(vec $&[]f32, vec_base int, n_heads int, head_dim int, eps f64) {
+    for h in 0:n_heads {
+        off := vec_base + h * head_dim
+        $sum := f32(0)
+        for j in 0:head_dim {
+            v := vec[off + j]
+            sum += v * v
+        }
+        inv := f32(1.0 / math.sqrt(f64(sum) / f64(head_dim) + eps))
+        for j in 0:head_dim {
+            vec[off + j] = vec[off + j] * inv
+        }
+    }
+}
+
+pub fn rmsnorm_slice_inplace(vec $&[]f32, off int, n int, weight &[]f32, eps f64) {
+    $sum := f32(0)
+    for j in 0:n {
+        v := vec[off + j]
+        sum += v * v
+    }
+    inv := f32(1.0 / math.sqrt(f64(sum) / f64(n) + eps))
+    for j in 0:n {
+        vec[off + j] = (vec[off + j] * inv) * weight[j]
+    }
+}

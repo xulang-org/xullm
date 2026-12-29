@@ -1,0 +1,79 @@
+@train
+
+#common
+#errors
+#loader
+#mcore
+#strconv
+#tensor
+
+pub fn run_train_distill(m &mcore.Model, kv $&mcore.PagedKvCache, sc $&mcore.InferScratch,
+                         teacher_path &string, samples &[]SftSample, out_path &string,
+                         distill_temp f64, distill_alpha f64,
+                         rank int, alpha f64, steps int, lr f64, max_grad_norm f64,
+                         ctx_limit int, kv_dtype tensor.DType, use_p4 bool) int {
+    if teacher_path.len == 0 { >> errors.new("train-distill requires --teacher <model_path>") }
+    if samples.len == 0 || rank <= 0 || steps <= 0 { >> errors.new("invalid train-distill arguments") }
+    teacher := loader.load_model((*teacher_path) + "", ctx_limit, use_p4) >>>
+    if teacher.cfg.vocab_size != m.cfg.vocab_size {
+        >> errors.new("teacher and student vocab_size mismatch")
+    }
+    $tkv := mcore.new_paged_kv_cache(&teacher.cfg, 1, kv_dtype) >>>
+    $tsc := mcore.new_infer_scratch(&teacher.cfg, mcore.PREFILL_CHUNK, 1, false, false)
+
+    $t_logits := [][]f32{}
+    $s_cached := []CachedSample{}
+    for si in 0:samples.len {
+        tc := cache_sample_logits(&teacher, $&tkv, $&tsc, &samples[si].ids, samples[si].mask_start) >>>
+        t_logits.push(~tc.b_cache)
+        sc_item := cache_sample_logits(m, kv, sc, &samples[si].ids, samples[si].mask_start) >>>
+        s_cached.push(~sc_item)
+    }
+
+    dim := m.cfg.dim
+    vocab := m.cfg.vocab_size
+    $ctx := new_lora_train_ctx(vocab, dim, rank, alpha)
+    $trow := common.alloc_zeros(vocab)
+    $d_ce := common.alloc_zeros(vocab)
+    $d_kl := common.alloc_zeros(vocab)
+
+    for step in 1:(steps + 1) {
+        lora_zero_grads($&ctx)
+        $tot_loss := 0.0
+        $tot_ce := 0.0
+        $tot_kl := 0.0
+        $cnt := 0
+        for si in 0:s_cached.len {
+            cs := &s_cached[si]
+            tc_arr := &t_logits[si]
+            for t in 0:cs.n_pairs {
+                if (t + 1) < cs.mask_start { -> }
+                h_base := t * dim
+                for i in 0:dim { ctx.h_row[i] = cs.h_cache[h_base + i] }
+                b_base := t * vocab
+                for i in 0:vocab {
+                    ctx.lrow[i] = cs.b_cache[b_base + i]
+                    trow[i] = tc_arr[b_base + i]
+                }
+                tensor.lora_add_f32($&ctx.lrow, &ctx.h_row, &ctx.a_mat, &ctx.b_mat, vocab, dim, rank, f32(ctx.scale))
+                ce_l := f64(tensor.cross_entropy_grad_f32($&d_ce, &ctx.lrow, cs.tokens[t + 1], vocab))
+                kl_l := f64(tensor.kl_div_grad_f32($&d_kl, &ctx.lrow, &trow, vocab, f32(distill_temp)))
+                for v in 0:vocab {
+                    ctx.dlogits[v] = f32((1.0 - distill_alpha) * f64(d_ce[v]) + distill_alpha * f64(d_kl[v]))
+                }
+                tot_ce += ce_l
+                tot_kl += kl_l
+                tot_loss += (1.0 - distill_alpha) * ce_l + distill_alpha * distill_temp * distill_temp * kl_l
+                cnt += 1
+                tensor.lora_backward_f32($&ctx.empty_dx, $&ctx.d_a, $&ctx.d_b, &ctx.dlogits, &ctx.h_row, &ctx.a_mat, &ctx.b_mat, vocab, dim, rank, ctx.scale)
+            }
+        }
+        if cnt <= 0 { >> errors.new("train-distill: no unmasked tokens") }
+        lora_step_adamw($&ctx, f32(1.0 / f64(cnt)), max_grad_norm, lr, step)
+        println("step:" + str(step) + " distill_loss:" + strconv.append_float("", tot_loss / f64(cnt), 102, 6) +
+                " ce:" + strconv.append_float("", tot_ce / f64(cnt), 102, 6) +
+                " kl:" + strconv.append_float("", tot_kl / f64(cnt), 102, 6))
+    }
+    empty_ckpt := ""
+    << lora_save_outputs(&ctx, kv, out_path, &empty_ckpt, steps) >>>
+}
